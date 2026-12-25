@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import glob
 import os
+import select
 import sys
 import time
 from dataclasses import dataclass
@@ -112,30 +113,48 @@ def parse_frames(raw: bytes) -> list[bytes]:
     return frames
 
 
-def transact(fd: int, group: int, command_ids: tuple[int, ...], payload: bytes) -> list[bytes]:
+def transact(
+    fd: int, group: int, command_ids: tuple[int, ...], payload: bytes,
+    *, response_size: int | None = None,
+) -> bytes | None:
+    """Wait up to 450 ms for one reply, including any fragmented reads."""
     request = moza.frame(group, MAIN_DEVICE, list(command_ids), payload)
-    raw = moza.xact(fd, request, 0.45)
+    if os.write(fd, request) != len(request):
+        raise OSError("short AB9 serial write")
     expected_group = (group + 0x80) & 0xFF
     expected_device = ((MAIN_DEVICE & 0x0F) << 4) | ((MAIN_DEVICE & 0xF0) >> 4)
-    return [
-        frame
-        for frame in parse_frames(raw)
-        if frame[2] == expected_group and frame[3] == expected_device
-    ]
+    prefix = bytes(command_ids)
+    deadline = time.monotonic() + 0.45
+    raw = b""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            return None
+        try:
+            chunk = os.read(fd, 256)
+        except BlockingIOError:
+            continue
+        if not chunk:
+            raise OSError("AB9 serial port disconnected")
+        raw += chunk
+        for frame in parse_frames(raw):
+            if frame[2] != expected_group or frame[3] != expected_device:
+                continue
+            body = frame[4:-1]
+            # Write ACKs need not echo the command. Reads must match both
+            # the command and its reply width, which can differ from the request.
+            if response_size is None:
+                return body
+            if body.startswith(prefix) and len(body) == len(prefix) + response_size:
+                return body[len(prefix):]
+        # One length byte limits an incomplete frame to 259 bytes.
+        raw = raw[-259:]
 
 
 def read_value(fd: int, query: Query) -> int | None:
-    frames = transact(fd, 30, query.command_ids, bytes(query.request_size))
-    for frame in frames:
-        body = frame[4:-1]
-        prefix = bytes(query.command_ids)
-        if not body.startswith(prefix):
-            continue
-        data = body[len(prefix) :]
-        if len(data) != query.response_size:
-            continue
-        return int.from_bytes(data, "big", signed=False)
-    return None
+    data = transact(fd, 30, query.command_ids, bytes(query.request_size),
+                    response_size=query.response_size)
+    return int.from_bytes(data, "big") if data is not None else None
 
 
 def print_status(fd: int) -> dict[str, int | None]:
@@ -154,8 +173,7 @@ def print_status(fd: int) -> dict[str, int | None]:
 
 def write_value(fd: int, label: str, command_ids: tuple[int, ...], value: int, size: int) -> None:
     payload = value.to_bytes(size, "big", signed=False)
-    frames = transact(fd, 31, command_ids, payload)
-    if not frames:
+    if transact(fd, 31, command_ids, payload) is None:
         raise RuntimeError(f"{label}: no acknowledgement")
     print(f"{label}: wrote {value}, acknowledged")
 

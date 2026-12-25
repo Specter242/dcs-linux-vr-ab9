@@ -249,32 +249,18 @@ def profile_values(profile: Profile, mode: str) -> dict[str, int]:
     return result
 
 
-def response_data(frame: bytes, command_ids: tuple[int, ...]) -> bytes | None:
-    body = frame[4:-1]
-    prefix = bytes(command_ids)
-    if not body.startswith(prefix):
-        return None
-    return body[len(prefix) :]
-
-
 def read_setting(fd: int, setting: Setting) -> int:
-    frames = ab9_control.transact(
-        fd,
-        30,
-        setting.command_ids,
-        bytes(setting.read_request_size),
+    data = ab9_control.transact(
+        fd, 30, setting.command_ids, bytes(setting.read_request_size),
+        response_size=setting.response_size,
     )
-    for frame in frames:
-        data = response_data(frame, setting.command_ids)
-        if data is None or len(data) != setting.response_size:
-            continue
-        return setting.decode(data)
-    raise RuntimeError(f"{setting.label}: no readable value")
+    if data is None:
+        raise RuntimeError(f"{setting.label}: no readable value")
+    return setting.decode(data)
 
 
 def write_setting(fd: int, setting: Setting, value: int) -> None:
-    frames = ab9_control.transact(fd, 31, setting.command_ids, setting.encode(value))
-    if not frames:
+    if ab9_control.transact(fd, 31, setting.command_ids, setting.encode(value)) is None:
         raise RuntimeError(f"{setting.label}: no acknowledgement")
 
 
