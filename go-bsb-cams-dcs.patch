@@ -1,0 +1,12 @@
+diff --git a/main.go b/main.go
+index c115fbc..86c1655 100644
+--- a/main.go
++++ b/main.go
+@@ -14,0 +15 @@ import (
++	"time"
+@@ -110,0 +112,2 @@ func main() {
++	// The camera paces the stream. Avoid the MJPEG default 50 ms delay.
++	stream.FrameInterval = time.Millisecond
+@@ -119 +122 @@ func main() {
+-	log.Fatal(http.ListenAndServe(":"+strconv.Itoa(*port), mux))
++	log.Fatal(http.ListenAndServe("127.0.0.1:"+strconv.Itoa(*port), mux))

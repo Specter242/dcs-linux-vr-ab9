@@ -59,6 +59,58 @@ are on a separate branch. The deployed launcher also has local tuning.
 | Supplementary effects | Saved Games LuaSocket exporter → localhost UDP 34399/34400 → Python profile and telemetry services, copied presets, serial/evdev. The installed Lua already skips unsupported gauge refreshes and backs off on refused telemetry sends. A Rust mixer would need identical replay, effect expiry, stop, arming and 15% cap tests. Leave motor behavior unchanged. The C probes are manual diagnostics. |
 | Non-rendering tools | Python eye health, quality profiles and feather installer, systemd user units, udev, native C OpenXR pose probe, jq, KScreen and updater run mainly at startup or on demand. Retain them. The old Python benchmark assumes a single GPU. The Rust sampler supports both AMD adapters. |
 
+## Beyond 2e camera delivery
+
+The installed go-bsb-cams v1.0.2 uses the LilliaElaine fork of mjpeg.
+`NewLiveStream` sets a 50 ms interval and the HTTP handler sleeps that
+long before reading each frame. The [camera patch](go-bsb-cams-dcs.patch)
+sets the interval to 1 ms and listens on IPv4 loopback only. It keeps
+the same camera format, JPEG processing and eye model. No DCS files or
+OpenXR layers change. This build is for a tracker on the same computer.
+
+On December 29 we ran Baballonia with the personal model in an isolated
+network namespace on Specdesk. A local UDP receiver counted only
+`/tracking/eye/LeftRightPitchYaw` messages on port 9020. Each run used
+a fresh process, discarded the first second and measured eight seconds.
+No camera imagery was saved. The sequence below includes a separate
+check with the One Euro filter off.
+
+| Streamer | One Euro | Gaze updates/s | p95 packet interval |
+| --- | --- | ---: | ---: |
+| Original | On | 17.46 | 70.55 ms |
+| Rebuilt | On | 64.73 | 20.29 ms |
+| Rebuilt | Off | 65.29 | 21.26 ms |
+| Rebuilt | On | 65.07 | 20.36 ms |
+| Original | On | 17.55 | 70.52 ms |
+
+These measurements establish delivery cadence outside DCS. They do not
+measure gaze accuracy, motion latency, visual stability or game FPS.
+For a worn comparison, keep smoothing and graphics fixed while switching
+the streamer. Check the speed of focus changes between instruments and
+whether text stays sharp during fixation. A persistent offset needs a
+separate calibration check.
+
+To reproduce the build, start at the repository root with Go 1.24.5 or
+newer, a C compiler, pkg-config and the libusb 1.0 headers. The tested
+build used Go 1.27.5. The patch is specific to the pinned source.
+
+```sh
+set -eu
+patchfile="$PWD/go-bsb-cams-dcs.patch"
+git clone --depth 1 --branch v1.0.2 https://github.com/LilliaElaine/go-bsb-cams.git
+cd go-bsb-cams
+test "$(git rev-parse HEAD)" = e1b1610598afbf0831864f8a9266859a93e28f47
+patch -p1 --fuzz=0 < "$patchfile"
+go mod download
+go mod verify
+go build -mod=readonly -trimpath -ldflags '-X main.gitVersion=v1.0.2-dcs-local' -o go-bsb-cams-dcs .
+```
+
+The build produces a separate executable. On Specdesk the tested copy is
+beside the original under `~/.local/share/dcs-linux/eye-tracking/bin/`.
+The original remains the default. Use the same `--port 8080` arguments
+for either version and stop the camera service before switching.
+
 ## December 29 runway measurements
 
 **Keep 5 ms for now.** It averaged 74.62 fresh FPS with 43 repeated

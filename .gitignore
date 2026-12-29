@@ -34,6 +34,7 @@
 !/src/bin/dcs-input-watch.rs
 !/src/bin/dcs-vr-wait.rs
 !dcs-runtime.patch
+!go-bsb-cams-dcs.patch
 !test_runtime.py
 !dcs-vr-record
 !VR_PERFORMANCE.md
