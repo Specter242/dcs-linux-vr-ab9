@@ -40,6 +40,7 @@ class Recorder(unittest.TestCase):
     def test_runway(self):
         proc = self.record("--runway", "5")
         self.assertEqual(proc.returncode, 32, proc.stderr)
+        self.assertIn("Click Fly", proc.stdout)
         self.assertIn("18.75", proc.stdout)
         self.assertIn("31.25", proc.stdout)
         self.assertEqual((self.home / "args").read_text().splitlines(), [

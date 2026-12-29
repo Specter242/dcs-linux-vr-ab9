@@ -21,7 +21,8 @@ case "${1:-}" in
     fi
     set -- --mission "Z:${mission//\//\\}"
     printf '%s\n' 'Using normal controls and force feedback. Clear the stick before flight.' \
-      'Unpause normally, spend three minutes in the cockpit, then exit DCS.'
+      'Click Fly in the briefing. If the simulation is still paused, press Pause/Break.' \
+      'Once the simulation is running, look ahead for two minutes, scan the displays for one minute, then exit DCS.'
     ;;
 esac
 if pgrep -x monado-service >/dev/null; then

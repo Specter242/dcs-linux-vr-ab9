@@ -14,8 +14,9 @@ dcs-vr-record --runway 5
 ```
 
 This starts the installed AH-64D Caucasus Runway Start quickstart through
-the usual launcher with live gaze and controls. Unpause, look straight
-ahead for two minutes, then spend one minute scanning both MPDs and the
+the usual launcher with live gaze and controls. **Click Fly in the briefing.**
+Press Pause/Break only if the simulation is still paused. Once it starts, look
+straight ahead for two minutes, then spend one minute scanning both MPDs and the
 TEDAC. Look for text shimmer, focus lag or a visible boundary during head
 turns. Exit DCS normally. Repeat with `dcs-vr-record --runway 6` to test
 frame reuse or `dcs-vr-record --runway 3` to test lower frame age.
