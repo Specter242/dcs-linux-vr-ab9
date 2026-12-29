@@ -83,12 +83,25 @@ check with the One Euro filter off.
 | Rebuilt | On | 65.07 | 20.36 ms |
 | Original | On | 17.55 | 70.52 ms |
 
-These measurements establish delivery cadence outside DCS. They do not
-measure gaze accuracy, motion latency, visual stability or game FPS.
-For a worn comparison, keep smoothing and graphics fixed while switching
-the streamer. Check the speed of focus changes between instruments and
-whether text stays sharp during fixation. A persistent offset needs a
-separate calibration check.
+The in-game comparison used the Beyond at 75 Hz on the Apache runway.
+Both flights used One Euro smoothing, the 5 ms Monado margin, legacy
+DXVK binding, the VR GPU profile, 0.22 peripheral and 0.95 focus density,
+FSR at 0.80 and 512 avionics. Count one gaze update per Baballonia
+`eyeUpdates` increment. Each update produces two outgoing messages.
+
+| Streamer | Gaze updates/s | Fresh FPS | Repeated latches | p99 wake to latch | Mean GPU use |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 17.50 | 74.52 | 58 (0.64%) | 34.79 ms | 59.5% |
+| Rebuilt | 62.32 | 73.68 | 158 (1.76%) | 40.96 ms | 60.6% |
+
+Both windows cover approximately 30–150 seconds after the first AB9
+telemetry frame. The original recorder started at control handoff, so its
+window shifts by the 19.671 seconds between log markers. The rebuilt run
+triggered directly on telemetry. These are single flights with uncontrolled
+head motion. Delivery rose 3.56×, while the second flight repeated more
+frames. Repeat in reverse order before attributing that cost to the camera.
+Neither the counters nor Monado timings measure gaze accuracy or the delay
+between eye movement and a visible focus change. Check fixation separately.
 
 To reproduce the build, start at the repository root with Go 1.24.5 or
 newer, a C compiler, pkg-config and the libusb 1.0 headers. The tested
