@@ -1,6 +1,29 @@
 #!/usr/bin/env bash
 # Run the existing direct VR launcher and analyze only after Monado shuts down.
 set -euo pipefail
+case "${1:-}" in
+  --help|-h)
+    printf '%s\n' 'Usage: dcs-vr-record [--runway [MARGIN_MS] | DCS_ARGUMENTS...]' \
+      'The runway test opens the AH-64D Caucasus quickstart with normal controls and gaze.' \
+      'Optional Monado margin for this run only, in whole milliseconds from 2 to 8.'
+    exit 0 ;;
+  --runway)
+    if (( $# > 2 )) || { (( $# == 2 )) && [[ ! "$2" =~ ^[2-8]$ ]]; }; then
+      printf 'Use --runway alone or with a margin from 2 to 8 ms.\n' >&2
+      exit 2
+    fi
+    if (( $# == 2 )); then export U_PACING_APP_MIN_MARGIN_MS="$2"; fi
+    mission='/mnt/dcs/Program Files/Eagle Dynamics/DCS World/Mods/aircraft/AH-64D/Missions/Quickstart/AH-64D_IA_CAUC_Runway Start.miz'
+    # The normal launcher mounts /mnt/dcs on demand.
+    if [[ -d '/mnt/dcs/Program Files' && ! -r "$mission" ]]; then
+      printf 'Missing AH-64D quickstart: %s\n' "$mission" >&2
+      exit 1
+    fi
+    set -- --mission "Z:${mission//\//\\}"
+    printf '%s\n' 'Using normal controls and force feedback. Clear the stick before flight.' \
+      'Unpause normally, spend three minutes in the cockpit, then exit DCS.'
+    ;;
+esac
 if pgrep -x monado-service >/dev/null; then
   printf 'Monado is already running. Close the existing VR session before recording.\n' >&2
   exit 1
@@ -22,9 +45,10 @@ if ! "$bin/dcs-vr-metrics" timeline --metrics "$run/session.protobuf" --output "
   exit "$status"
 fi
 {
-  printf 'Session\tStart(s)\tSpan(s)\tApp FPS\tFresh FPS\tReuse(%%)\tp99 interval(ms)\n'
+  printf 'Session\tStart(s)\tSpan(s)\tApp FPS\tFresh FPS\tReuse(%%)\tp99 interval(ms)\tMean age(ms)\tp99 age(ms)\n'
   jq -r '.[] | [.session_id, .offset_seconds, .window_seconds, .application_fps, .fresh_frame_fps,
-   .reused_frame_percent, .frame_interval_ms.p99] | map(if . == null then "-" else (. * 100 | round / 100 | tostring) end) | @tsv' "$run/timeline.json"
+   .reused_frame_percent, .frame_interval_ms.p99, .wake_to_latch_ms.mean, .wake_to_latch_ms.p99]
+   | map(if . == null then "-" else (. * 100 | round / 100 | tostring) end) | @tsv' "$run/timeline.json"
 } | column -t -s $'\t'
 printf 'Saved %s/timeline.json. Times include loading, menus and pauses.\n' "$run"
 exit "$status"

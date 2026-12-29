@@ -14,7 +14,9 @@ for running standalone DCS World on Linux with:
 
 For the current GE-Proton 11 setup, see the [VR dependency review and Rust
 tools](VR_PERFORMANCE.md). Run `dcs-vr-record` to measure fresh frame delivery
-throughout a session. Normal launches leave recording off.
+throughout a session, or `dcs-vr-record --runway 5` to start the AH-64D
+Caucasus runway check with a 5 ms Monado margin. Normal launches leave
+recording off.
 
 ## Original August test system
 
