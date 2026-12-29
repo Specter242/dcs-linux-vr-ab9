@@ -5,7 +5,7 @@ use anyhow::{ensure, Context, Result};
 use prost::Message;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io::BufRead,
 };
 
@@ -33,6 +33,8 @@ struct Frame {
     session: i64,
     #[prost(int64, tag = "2")]
     id: i64,
+    #[prost(uint64, tag = "4")]
+    scheduled_wake: u64,
     #[prost(uint64, tag = "5")]
     deadline: u64,
     #[prost(uint64, tag = "10")]
@@ -225,6 +227,19 @@ pub fn timeline(input: impl BufRead, hz: f64) -> Result<Value> {
     Ok(Value::Array(rows))
 }
 
+fn stages(frames: &[&Frame]) -> Value {
+    let stage =
+        |measure: fn(&Frame) -> f64| distribution(frames.iter().map(|f| measure(f)).collect());
+    json!({
+        "frames": frames.len(),
+        "wake_lateness_ms": distribution(frames.iter().filter(|f| f.scheduled_wake > 0)
+            .map(|f| ms(f.wake,f.scheduled_wake)).collect()),
+        "wake_to_begin_ms": stage(|f| ms(f.begin,f.wake)),
+        "begin_to_submit_ms": stage(|f| ms(f.submit,f.begin)),
+        "submit_to_gpu_done_ms": stage(|f| ms(f.done,f.submit)),
+    })
+}
+
 struct Index<'a> {
     session: &'a Session,
     gpu: &'a HashMap<i64, f64>,
@@ -276,6 +291,7 @@ impl<'a> Index<'a> {
         let mut run = 0;
         let mut repeats = 0;
         let mut gaps = Vec::new();
+        let mut pending = HashSet::new();
         for pair in latches.windows(2) {
             let u = &pair[1];
             if u.id != pair[0].id {
@@ -290,8 +306,17 @@ impl<'a> Index<'a> {
             use std::ops::Bound::{Excluded, Unbounded};
             if let Some((_, next)) = frames.range((Excluded(u.id), Unbounded)).next() {
                 gaps.push(ms(next.done, u.time));
+                // A long stall can repeat the same latch many times. Weight each
+                // pending frame only once when comparing its pipeline stages.
+                if next.done > u.time {
+                    pending.insert(next.id);
+                }
             }
         }
+        let (pending_frames, other_frames): (Vec<_>, Vec<_>) = completed
+            .iter()
+            .copied()
+            .partition(|f| pending.contains(&f.id));
         let transitions = latches.len() - 1;
         let stage = |measure: fn(&Frame) -> f64| {
             distribution(completed.iter().map(|f| measure(f)).collect())
@@ -324,6 +349,8 @@ impl<'a> Index<'a> {
             "reused_frame_percent": 100. * repeats as f64 / transitions as f64,
             "longest_consecutive_reused_latches": longest,
             "reused_latches": repeats,
+            "pending_at_reuse": stages(&pending_frames),
+            "other_completions": stages(&other_frames),
             "reuse_newer_frame_already_done": gaps.iter().filter(|g| **g <= 0.).count(),
             "reuse_newer_frame_done_within_1ms_after": gaps.iter().filter(|g| **g > 0. && **g <= 1.).count(),
             "reuse_no_newer_frame_recorded": repeats - gaps.len(),
@@ -365,6 +392,7 @@ mod tests {
                 frame: Some(Frame {
                     session: 7,
                     id,
+                    scheduled_wake: (done - 9) * 1_000_000,
                     wake: (done - 8) * 1_000_000,
                     begin: (done - 7) * 1_000_000,
                     submit: (done - 2) * 1_000_000,
@@ -404,6 +432,9 @@ mod tests {
         assert_eq!(v["compositor_latches"], 4);
         assert_eq!(v["longest_consecutive_reused_latches"], 1);
         assert_eq!(v["reused_latches"], 2);
+        assert_eq!(v["pending_at_reuse"]["frames"], 1);
+        assert_eq!(v["other_completions"]["frames"], 1);
+        assert_eq!(v["pending_at_reuse"]["wake_lateness_ms"]["mean"], 1.0);
         assert_eq!(v["reuse_newer_frame_already_done"], 1);
         assert_eq!(v["reuse_newer_frame_done_within_1ms_after"], 1);
         assert_eq!(v["wake_to_latch_ms"]["max"], 27.0);
