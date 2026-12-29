@@ -124,6 +124,52 @@ beside the original under `~/.local/share/dcs-linux/eye-tracking/bin/`.
 The original remains the default. Use the same `--port 8080` arguments
 for either version and stop the camera service before switching.
 
+## Closed-eye handling and panel clarity
+
+The installed OpenXR OSC receiver averages the two gaze vectors. It ignores
+the separate eyelid message. Baballonia already weights vertical position by
+eye openness, but its horizontal blend can retain part of a closed eye's
+estimate. With one eye shut and the other reported 60% open, the shut eye
+still contributes 20% of the mean yaw. Changing the order of the yaw values
+would leave the average unchanged.
+
+The optional [Baballonia patch](baballonia-wink.patch) checks each model
+output before smoothing. A closure score of at least 0.65 excludes that
+eye until it falls to 0.35 or less. During a wink the visible angles go
+into both slots before and after filtering. This keeps bad angles out of
+the filter history and prevents old estimates from moving the focus.
+When both eyes are closed it stops submitting samples. Prolonged closure
+can trigger the receiver's stale-gaze timeout or delay startup. These
+thresholds are experimental. The patch makes no correction to normal
+two-eye fixation and assumes no physical left/right mapping.
+
+Use Baballonia `5dbd332bc7f94868ec9b11a1b9ebd3c28acb91be` with the
+[September DCS changes](https://github.com/Specter242/dcs-linux-vr-ab9/blob/f7f95505f12659469a3eac52e1afce91242403e4/baballonia-dcs.patch)
+already applied. From this repository, with `BABALLONIA` set to the
+path of that source tree and the .NET 10 SDK available, apply the patch
+and run the checks.
+
+```sh
+git -C "$BABALLONIA" apply --check "$PWD/baballonia-wink.patch"
+git -C "$BABALLONIA" apply "$PWD/baballonia-wink.patch"
+./test_wink_guard.sh "$BABALLONIA"
+```
+
+Build a separate copy of the tracker. Set `BABALLONIA_DCS_WINK_GUARD=1`
+only for the test process. The default path is unchanged. With the head
+still, fixate on one label, close and reopen each eye separately, then
+repeat off-center. Compare the size of the focus jump and the time to
+settle. Check for drift with both eyes open separately.
+
+For printed cockpit labels, keep textures at High and avionics at 512.
+The avionics control changes the displays. Compare FSR at 0.80 with
+upscaling off, retaining TAA, focus density, peripheral density and the
+same tracker build. Read the same panel straight ahead, then glance at
+it without turning. Compare fresh frames and repeats after each run.
+If only oblique labels are soft, test anisotropic filtering separately.
+This DCS build maps 16× to `anisotropy = 4`. The performance preset
+writes `8`, outside the menu range. Its effective filtering is unknown.
+
 ## December 29 runway measurements
 
 **Keep 5 ms for now.** It averaged 74.62 fresh FPS with 43 repeated

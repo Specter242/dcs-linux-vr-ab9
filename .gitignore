@@ -35,6 +35,8 @@
 !/src/bin/dcs-vr-wait.rs
 !dcs-runtime.patch
 !go-bsb-cams-dcs.patch
+!baballonia-wink.patch
+!test_wink_guard.sh
 !test_runtime.py
 !dcs-vr-record
 !VR_PERFORMANCE.md

@@ -1,0 +1,81 @@
+--- a/src/Baballonia/Services/Inference/EyeProcessingPipeline.cs
++++ b/src/Baballonia/Services/Inference/EyeProcessingPipeline.cs
+@@ -13,6 +13,9 @@
+     private readonly ImageCollector _imageCollector = new();
+
+     public bool StabilizeEyes { get; set; } = true;
++
++    private readonly WinkGuard? _winkGuard =
++        Environment.GetEnvironmentVariable("BABALLONIA_DCS_WINK_GUARD") == "1" ? new WinkGuard() : null;
+
+     private long _updates;
+     private long _frames;
+@@ -98,9 +101,18 @@
+             return StopAt("null-inference-result");
+         }
+
++        if (_winkGuard != null && !_winkGuard.Prepare(inferenceResult))
++        {
++            frame.Dispose();
++            collected.Dispose();
++            return StopAt("no-visible-eye");
++        }
++
+         if (Filter != null)
+         {
+             inferenceResult = Filter.Filter(inferenceResult);
++            if (_winkGuard != null)
++                inferenceResult = _winkGuard.AfterFilter(inferenceResult);
+         }
+
+         ProcessExpressions(ref inferenceResult);
+--- /dev/null
++++ b/src/Baballonia/Services/Inference/WinkGuard.cs
+@@ -0,0 +1,47 @@
++namespace Baballonia.Services.Inference;
++
++// Project the single visible gaze into both slots before the tracker blends them.
++// Indices refer to model triples, so physical camera order is immaterial.
++internal sealed class WinkGuard
++{
++    private bool _firstClosed;
++    private bool _secondClosed;
++
++    // Input is closure, where 1 means shut. Hysteresis avoids chatter mid-blink.
++    private static bool Closed(float lid, bool previous) =>
++        lid >= 0.65f || (previous && lid > 0.35f);
++
++    public bool Prepare(float[] raw)
++    {
++        if (raw.Length != 6) return false;
++        foreach (float value in raw)
++            if (!float.IsFinite(value)) return false;
++
++        _firstClosed = Closed(raw[2], _firstClosed);
++        _secondClosed = Closed(raw[5], _secondClosed);
++        if (_firstClosed && _secondClosed) return false;
++
++        // Keep spurious angles out of the smoothing history during a wink.
++        CopyVisibleAngles(raw);
++        return true;
++    }
++
++    public float[] AfterFilter(float[] filtered)
++    {
++        if (!_firstClosed && !_secondClosed) return filtered;
++
++        // One Euro retains this array. Leave its per-eye state untouched.
++        var result = (float[])filtered.Clone();
++        CopyVisibleAngles(result);
++        return result;
++    }
++
++    private void CopyVisibleAngles(float[] values)
++    {
++        if (!_firstClosed && !_secondClosed) return;
++        int from = _firstClosed ? 3 : 0;
++        int to = 3 - from;
++        values[to] = values[from];
++        values[to + 1] = values[from + 1];
++    }
++}
