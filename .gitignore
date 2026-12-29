@@ -24,3 +24,9 @@
 !ab9_spring_test.c
 !ab9_state.c
 !dcs-eye-osc-bridge.py
+!Cargo.toml
+!Cargo.lock
+!/src/
+!/src/main.rs
+!/src/capture.rs
+!/src/metrics.rs
