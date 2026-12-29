@@ -1,12 +1,14 @@
 --- a/dcs-input-sync
 +++ b/dcs-input-sync
-@@ -199,4 +199,17 @@
+@@ -199,4 +199,19 @@
    declare -A seen_guid=()
 -
 +
 +  local watcher="$HOME/.local/bin/dcs-input-watch" pid
++  # DCS renames its main thread to Main. Match the Windows executable at
++  # the start of argv, excluding the UMU and Proton wrappers.
 +  if [[ "${DCS_RUST_HELPERS:-1}" == 1 && -x "$watcher" ]] &&
-+      pid="$(pgrep -x 'DCS\.exe')" && [[ "$pid" =~ ^[0-9]+$ ]]; then
++      pid="$(pgrep -f '^[A-Za-z]:[\\/](dcs[\\/])?Program Files[\\/]Eagle Dynamics[\\/]DCS World[\\/]bin[\\/]DCS\.exe([[:space:]]|$)')" && [[ "$pid" =~ ^[0-9]+$ ]]; then
 +    if "$watcher" "$DCS_LOG" "$pid" "${DEVICES[@]}" |
 +        while IFS=$'\t' read -r device guid; do
 +          sync_reconnected_device "$device" "$guid" || true
