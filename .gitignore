@@ -35,3 +35,4 @@
 !/src/bin/dcs-vr-wait.rs
 !dcs-runtime.patch
 !test_runtime.py
+!dcs-vr-record

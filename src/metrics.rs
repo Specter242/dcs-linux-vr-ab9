@@ -101,23 +101,12 @@ fn ms(end: u64, start: u64) -> f64 {
     (i128::from(end) - i128::from(start)) as f64 / 1e6
 }
 
-pub fn analyze(
-    mut input: impl BufRead,
-    meta: &Value,
-    session: Option<i64>,
-    hz: f64,
-) -> Result<Value> {
-    let start = meta["start_monotonic_ns"]
-        .as_u64()
-        .context("missing capture start")?;
-    let end = meta["end_monotonic_ns"]
-        .as_u64()
-        .context("missing capture end")?;
-    ensure!(
-        start < end && hz.is_finite() && hz > 0.,
-        "invalid window or refresh rate"
-    );
-    let window = start..end;
+struct Recording {
+    sessions: BTreeMap<i64, Session>,
+    gpu: HashMap<i64, f64>,
+}
+
+fn read(mut input: impl BufRead) -> Result<Recording> {
     let mut buf = Vec::new();
     let header = next_record(&mut input, &mut buf)?;
     ensure!(
@@ -144,6 +133,25 @@ pub fn analyze(
             gpu.insert(g.system, ms(g.end, g.start));
         }
     }
+    for session in sessions.values_mut() {
+        session.latches.sort_unstable_by_key(|l| l.time);
+    }
+    Ok(Recording { sessions, gpu })
+}
+
+pub fn analyze(input: impl BufRead, meta: &Value, session: Option<i64>, hz: f64) -> Result<Value> {
+    let start = meta["start_monotonic_ns"]
+        .as_u64()
+        .context("missing capture start")?;
+    let end = meta["end_monotonic_ns"]
+        .as_u64()
+        .context("missing capture end")?;
+    ensure!(
+        start < end && hz.is_finite() && hz > 0.,
+        "invalid window or refresh rate"
+    );
+    let window = start..end;
+    let Recording { sessions, gpu } = read(input)?;
     let counts: BTreeMap<_, _> = sessions
         .iter()
         .map(|(id, s)| (*id, s.frames.len()))
@@ -166,109 +174,175 @@ pub fn analyze(
         );
         active[0]
     };
-    let Session {
-        frames,
-        mut latches,
-    } = sessions
-        .remove(&sid)
-        .context("session absent from stream")?;
-    // Join before trimming. A frame may wake before the window or latch after it.
-    let mut first = HashMap::new();
-    latches.sort_unstable_by_key(|l| l.time);
-    for u in &latches {
-        first.entry(u.id).or_insert(u.time);
-    }
-    latches.retain(|l| window.contains(&l.time));
-    let mut completed: Vec<_> = frames
-        .values()
-        .filter(|f| window.contains(&f.done))
-        .collect();
-    completed.sort_unstable_by_key(|f| f.done);
-    let n = completed.len();
-    ensure!(
-        n >= 2 && latches.len() >= 2,
-        "too few frames or latches for session {sid}"
-    );
-    let elapsed = ms(latches.last().unwrap().time, latches[0].time) / 1000.;
-    let min_wake = completed.iter().map(|f| f.wake).min().unwrap();
-    let max_wake = completed.iter().map(|f| f.wake).max().unwrap();
-    ensure!(
-        elapsed > 0. && min_wake > 0 && max_wake > min_wake,
-        "invalid latch or wake span"
-    );
-
-    let mut longest = 0;
-    let mut run = 0;
-    let mut repeats = 0;
-    let mut gaps = Vec::new();
-    for pair in latches.windows(2) {
-        let u = &pair[1];
-        if u.id != pair[0].id {
-            run = 0;
-            continue;
-        }
-        repeats += 1;
-        run += 1;
-        longest = longest.max(run);
-        // Diagnostic only. Completing a newer image doesn't prove it was
-        // eligible for display or that changing the margin would rescue it.
-        use std::ops::Bound::{Excluded, Unbounded};
-        if let Some((_, next)) = frames.range((Excluded(u.id), Unbounded)).next() {
-            gaps.push(ms(next.done, u.time));
-        }
-    }
-    let transitions = latches.len() - 1;
-    let stage =
-        |measure: fn(&Frame) -> f64| distribution(completed.iter().map(|f| measure(f)).collect());
-    let percent = |predicate: &dyn Fn(&Frame) -> bool| {
-        100. * completed.iter().filter(|f| predicate(f)).count() as f64 / n as f64
-    };
-    let intervals = completed
-        .windows(2)
-        .map(|w| ms(w[1].done, w[0].done))
-        .collect();
-    let age = latches
-        .iter()
-        .filter_map(|u| frames.get(&u.id).map(|f| ms(u.time, f.wake)))
-        .collect();
-    let delay = completed
-        .iter()
-        .filter_map(|f| first.get(&f.id).map(|t| ms(*t, f.done)))
-        .collect();
-    let compositor = latches
-        .iter()
-        .filter_map(|l| gpu.get(&l.system).copied())
-        .collect();
-    Ok(json!({
-        "label": meta["label"], "session_id": sid, "session_frame_counts": counts,
-        "hardware": meta["hardware"], "gpu_pci": meta["gpu_pci"],
-        "window_seconds": ms(end,start) / 1000., "refresh_hz": hz,
-        "application_frames": n, "compositor_latches": latches.len(),
-        "application_fps": (n-1) as f64 * 1000. / ms(max_wake,min_wake),
-        "latches_per_second": transitions as f64 / elapsed,
-        "fresh_frame_fps": (transitions-repeats) as f64 / elapsed,
-        "reused_frame_percent": 100. * repeats as f64 / transitions as f64,
-        "longest_consecutive_reused_latches": longest,
-        "reused_latches": repeats,
-        "reuse_newer_frame_already_done": gaps.iter().filter(|g| **g <= 0.).count(),
-        "reuse_newer_frame_done_within_1ms_after": gaps.iter().filter(|g| **g > 0. && **g <= 1.).count(),
-        "reuse_no_newer_frame_recorded": repeats - gaps.len(),
-        "reuse_to_next_completion_ms": distribution(gaps),
-        "frame_interval_ms": distribution(intervals),
-        "wake_to_latch_ms": distribution(age),
-        "completion_to_first_latch_ms": distribution(delay),
-        "compositor_gpu_ms": distribution(compositor),
-        "application_work_ms": stage(|f| ms(f.done,f.wake)),
-        "wake_to_begin_ms": stage(|f| ms(f.begin,f.wake)),
-        "begin_to_submit_ms": stage(|f| ms(f.submit,f.begin)),
-        "submit_to_gpu_done_ms": stage(|f| ms(f.done,f.submit)),
-        "gpu_done_lateness_ms": stage(|f| ms(f.done,f.deadline)),
-        "completed_frames_never_latched_percent": percent(&|f| !first.contains_key(&f.id)),
-        "work_over_refresh_budget_percent": percent(&|f| ms(f.done,f.wake) > 1000./hz),
-        "predicted_gpu_deadline_late_percent": percent(&|f| f.done > f.deadline)
-    }))
+    let session = sessions.get(&sid).context("session absent from stream")?;
+    let index = Index::new(session, &gpu);
+    let mut result = index.summarize(start, end, hz)?;
+    result["label"] = meta["label"].clone();
+    result["session_id"] = json!(sid);
+    result["session_frame_counts"] = json!(counts);
+    result["hardware"] = meta["hardware"].clone();
+    result["gpu_pci"] = meta["gpu_pci"].clone();
+    Ok(result)
 }
 
+/// Summarize each rendering session separately. No process sampling or game
+/// integration is required. Minutes are relative to the first observed latch.
+pub fn timeline(input: impl BufRead, hz: f64) -> Result<Value> {
+    ensure!(hz.is_finite() && hz > 0., "invalid refresh rate");
+    let data = read(input)?;
+    let mut rows = Vec::new();
+    const MINUTE: u64 = 60_000_000_000;
+    for (id, session) in &data.sessions {
+        let Some(origin) = session.latches.first().map(|u| u.time) else {
+            continue;
+        };
+        let end = session
+            .latches
+            .last()
+            .unwrap()
+            .time
+            .checked_add(1)
+            .context("invalid timestamp")?;
+        let index = Index::new(session, &data.gpu);
+        // Walk populated buckets only. A clock jump must not generate billions of empty reports.
+        let mut remaining = &session.latches[..];
+        while let Some(latch) = remaining.first() {
+            let offset = (latch.time - origin) / MINUTE * MINUTE;
+            let start = origin + offset;
+            let stop = start.saturating_add(MINUTE).min(end);
+            let mut report = match index.summarize(start, stop, hz) {
+                Ok(v) => v,
+                Err(err) => json!({"unavailable": err.to_string()}),
+            };
+            report["session_id"] = json!(id);
+            report["offset_seconds"] = json!(offset / 1_000_000_000);
+            report["window_seconds"] = json!(ms(stop, start) / 1000.);
+            rows.push(report);
+            remaining = &remaining[remaining.partition_point(|u| u.time < stop)..];
+        }
+    }
+    ensure!(!rows.is_empty(), "no rendering sessions recorded");
+    Ok(Value::Array(rows))
+}
+
+struct Index<'a> {
+    session: &'a Session,
+    gpu: &'a HashMap<i64, f64>,
+    first: HashMap<i64, u64>,
+    by_completion: Vec<&'a Frame>,
+}
+
+impl<'a> Index<'a> {
+    fn new(session: &'a Session, gpu: &'a HashMap<i64, f64>) -> Self {
+        // Join before trimming. A frame may wake before the window or latch after it.
+        let mut first = HashMap::new();
+        for u in &session.latches {
+            first.entry(u.id).or_insert(u.time);
+        }
+        let mut by_completion: Vec<_> = session.frames.values().collect();
+        by_completion.sort_unstable_by_key(|f| f.done);
+        Self {
+            session,
+            gpu,
+            first,
+            by_completion,
+        }
+    }
+
+    fn summarize(&self, start: u64, end: u64, hz: f64) -> Result<Value> {
+        let frames = &self.session.frames;
+        let all = &self.session.latches;
+        let latches =
+            &all[all.partition_point(|l| l.time < start)..all.partition_point(|l| l.time < end)];
+        let sorted = &self.by_completion;
+        let completed = &sorted
+            [sorted.partition_point(|f| f.done < start)..sorted.partition_point(|f| f.done < end)];
+        let first = &self.first;
+        let gpu = self.gpu;
+        let n = completed.len();
+        ensure!(
+            n >= 2 && latches.len() >= 2,
+            "too few frames or latches in window"
+        );
+        let elapsed = ms(latches.last().unwrap().time, latches[0].time) / 1000.;
+        let min_wake = completed.iter().map(|f| f.wake).min().unwrap();
+        let max_wake = completed.iter().map(|f| f.wake).max().unwrap();
+        ensure!(
+            elapsed > 0. && min_wake > 0 && max_wake > min_wake,
+            "invalid latch or wake span"
+        );
+
+        let mut longest = 0;
+        let mut run = 0;
+        let mut repeats = 0;
+        let mut gaps = Vec::new();
+        for pair in latches.windows(2) {
+            let u = &pair[1];
+            if u.id != pair[0].id {
+                run = 0;
+                continue;
+            }
+            repeats += 1;
+            run += 1;
+            longest = longest.max(run);
+            // Diagnostic only. Completing a newer image doesn't prove it was
+            // eligible for display or that changing the margin would rescue it.
+            use std::ops::Bound::{Excluded, Unbounded};
+            if let Some((_, next)) = frames.range((Excluded(u.id), Unbounded)).next() {
+                gaps.push(ms(next.done, u.time));
+            }
+        }
+        let transitions = latches.len() - 1;
+        let stage = |measure: fn(&Frame) -> f64| {
+            distribution(completed.iter().map(|f| measure(f)).collect())
+        };
+        let percent = |predicate: &dyn Fn(&Frame) -> bool| {
+            100. * completed.iter().filter(|f| predicate(f)).count() as f64 / n as f64
+        };
+        let intervals = completed
+            .windows(2)
+            .map(|w| ms(w[1].done, w[0].done))
+            .collect();
+        let age = latches
+            .iter()
+            .filter_map(|u| frames.get(&u.id).map(|f| ms(u.time, f.wake)))
+            .collect();
+        let delay = completed
+            .iter()
+            .filter_map(|f| first.get(&f.id).map(|t| ms(*t, f.done)))
+            .collect();
+        let compositor = latches
+            .iter()
+            .filter_map(|l| gpu.get(&l.system).copied())
+            .collect();
+        Ok(json!({
+            "window_seconds": ms(end,start) / 1000., "refresh_hz": hz,
+            "application_frames": n, "compositor_latches": latches.len(),
+            "application_fps": (n-1) as f64 * 1000. / ms(max_wake,min_wake),
+            "latches_per_second": transitions as f64 / elapsed,
+            "fresh_frame_fps": (transitions-repeats) as f64 / elapsed,
+            "reused_frame_percent": 100. * repeats as f64 / transitions as f64,
+            "longest_consecutive_reused_latches": longest,
+            "reused_latches": repeats,
+            "reuse_newer_frame_already_done": gaps.iter().filter(|g| **g <= 0.).count(),
+            "reuse_newer_frame_done_within_1ms_after": gaps.iter().filter(|g| **g > 0. && **g <= 1.).count(),
+            "reuse_no_newer_frame_recorded": repeats - gaps.len(),
+            "reuse_to_next_completion_ms": distribution(gaps),
+            "frame_interval_ms": distribution(intervals),
+            "wake_to_latch_ms": distribution(age),
+            "completion_to_first_latch_ms": distribution(delay),
+            "compositor_gpu_ms": distribution(compositor),
+            "application_work_ms": stage(|f| ms(f.done,f.wake)),
+            "wake_to_begin_ms": stage(|f| ms(f.begin,f.wake)),
+            "begin_to_submit_ms": stage(|f| ms(f.submit,f.begin)),
+            "submit_to_gpu_done_ms": stage(|f| ms(f.done,f.submit)),
+            "gpu_done_lateness_ms": stage(|f| ms(f.done,f.deadline)),
+            "completed_frames_never_latched_percent": percent(&|f| !first.contains_key(&f.id)),
+            "work_over_refresh_budget_percent": percent(&|f| ms(f.done,f.wake) > 1000./hz),
+            "predicted_gpu_deadline_late_percent": percent(&|f| f.done > f.deadline)
+        }))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +430,26 @@ mod tests {
         assert!(analyze(&b[..], &window(), None, 75.).is_err());
         assert!(analyze(&b[..], &window(), Some(7), 75.).is_ok());
         assert!(analyze(&b[..], &window(), Some(8), 75.).is_err());
+    }
+
+    #[test]
+    fn timeline_includes_partial_tail_and_keeps_sparse_windows_visible() {
+        let mut b = fixture();
+        Record {
+            used: Some(Latch {
+                session: 7,
+                time: 130_010_000_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode_length_delimited(&mut b)
+        .unwrap();
+        let rows = timeline(&b[..], 75.).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        assert_eq!(rows[0]["compositor_latches"], 5);
+        assert_eq!(rows[1]["offset_seconds"], 120);
+        assert!(rows[1]["unavailable"].is_string());
     }
 
     #[test]

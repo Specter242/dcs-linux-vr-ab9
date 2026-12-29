@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Run the existing direct VR launcher and analyze only after Monado shuts down.
+set -euo pipefail
+if pgrep -x monado-service >/dev/null; then
+  printf 'Monado is already running. Close the existing VR session before recording.\n' >&2
+  exit 1
+fi
+bin="$HOME/.local/bin"
+root="${XDG_STATE_HOME:-$HOME/.local/state}/dcs-linux/metrics"
+mkdir -p "$root"
+run="$(mktemp -d "$root/$(date +%Y%m%dT%H%M%S)-XXXXXXXX")"
+printf 'Recording Monado timings in %s\n' "$run"
+# Keep a narrow list of requested overrides. An unset value means launcher default.
+jq -n 'env | {DCS_RUST_HELPERS, U_PACING_APP_MIN_MARGIN_MS, DCS_GPU_POWER_PROFILE,
+  DCS_DXVK_BINDING, DCS_DXVK_RELAXED_BARRIERS, DCS_WAYVR, DCS_RUNTIME}' > "$run/overrides.json"
+sha256sum "$bin/dcs-linux" "$bin/dcs-input-sync" > "$run/launcher.sha256"
+status=0
+XRT_METRICS_FILE="$run/session.protobuf" "$bin/dcs-vr" "$@" || status=$?
+if ! "$bin/dcs-vr-metrics" timeline --metrics "$run/session.protobuf" --output "$run/timeline.json"; then
+  printf 'No usable timeline. Check %s and the Monado log.\n' "$run" >&2
+  if (( status == 0 )); then status=1; fi
+  exit "$status"
+fi
+{
+  printf 'Session\tStart(s)\tSpan(s)\tApp FPS\tFresh FPS\tReuse(%%)\tp99 interval(ms)\n'
+  jq -r '.[] | [.session_id, .offset_seconds, .window_seconds, .application_fps, .fresh_frame_fps,
+   .reused_frame_percent, .frame_interval_ms.p99] | map(if . == null then "-" else (. * 100 | round / 100 | tostring) end) | @tsv' "$run/timeline.json"
+} | column -t -s $'\t'
+printf 'Saved %s/timeline.json. Times include loading, menus and pauses.\n' "$run"
+exit "$status"

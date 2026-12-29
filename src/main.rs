@@ -31,6 +31,15 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Report per-minute timing for each rendering session without a separate capture.
+    Timeline {
+        #[arg(long)]
+        metrics: PathBuf,
+        #[arg(long, default_value_t = 75.0)]
+        hz: f64,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Analyze a flushed XRT_METRICS_FILE over a captured monotonic time window.
     Analyze {
         #[arg(long)]
@@ -80,6 +89,14 @@ fn main() -> Result<()> {
                 capture::capture(pid, seconds, &label, pci.as_deref())?,
                 Some(output),
             )
+        }
+        Command::Timeline {
+            metrics,
+            hz,
+            output,
+        } => {
+            let file = File::open(&metrics).with_context(|| metrics.display().to_string())?;
+            (metrics::timeline(BufReader::new(file), hz)?, output)
         }
         Command::Analyze {
             metrics,
