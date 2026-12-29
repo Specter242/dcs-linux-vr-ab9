@@ -1,0 +1,35 @@
+--- a/dcs-input-sync
++++ b/dcs-input-sync
+@@ -199,4 +199,17 @@
+   declare -A seen_guid=()
+-
++
++  local watcher="$HOME/.local/bin/dcs-input-watch" pid
++  if [[ "${DCS_RUST_HELPERS:-1}" == 1 && -x "$watcher" ]] &&
++      pid="$(pgrep -x 'DCS\.exe')" && [[ "$pid" =~ ^[0-9]+$ ]]; then
++    if "$watcher" "$DCS_LOG" "$pid" "${DEVICES[@]}" |
++        while IFS=$'\t' read -r device guid; do
++          sync_reconnected_device "$device" "$guid" || true
++        done; then
++      capture_now
++      return
++    fi
++    printf 'Rust input watcher failed, resuming shell watcher.\n' >&2
++  fi
++
+   for device in "${DEVICES[@]}"; do
+     seen_guid["$device"]="$(latest_guid "$device" || true)"
+--- a/dcs-linux
++++ b/dcs-linux
+@@ -639,3 +639,11 @@
++  # Wake on either exit. Keep the original status check and fallback for
++  # missing helpers, blocked pidfd syscalls and races at startup.
++  local waiter="$HOME/.local/bin/dcs-vr-wait"
++  if [[ "${DCS_RUST_HELPERS:-1}" == 1 && -x "$waiter" ]]; then
++    "$waiter" "$dcs_pid" "$monado_pid" &
++    wait "$!" || printf 'Rust process monitor failed, resuming shell checks.\n' >&2
++  fi
++
+   while process_is_running "$dcs_pid"; do
+     if ! process_is_running "$monado_pid"; then
+       monado_failed=1

@@ -30,3 +30,8 @@
 !/src/main.rs
 !/src/capture.rs
 !/src/metrics.rs
+!/src/bin/
+!/src/bin/dcs-input-watch.rs
+!/src/bin/dcs-vr-wait.rs
+!dcs-runtime.patch
+!test_runtime.py
