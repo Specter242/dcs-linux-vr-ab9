@@ -1,11 +1,28 @@
 # DCS VR on Ryzen 7 9800X3D and Radeon RX 9070 XT
 
 **Aim for 75 fresh frames per second at 75 Hz.** Each refresh gives the system
-13.33 ms. The most promising work is to reduce the time and variability between
-DCS submitting an image and Monado seeing it complete. Measure this first on
-the current build. Historical results below predate the Rust helpers.
+13.33 ms. Watch for instances where DCS keeps up on average but Monado
+displays the previous image again.
 
 ## What to run
+
+For a hands-on check on Specdesk, put on the Beyond, leave the AB9 clear,
+and close any running VR session. Start with the normal 5 ms margin.
+
+```sh
+dcs-vr-record --runway 5
+```
+
+This starts the installed AH-64D Caucasus Runway Start quickstart through
+the usual launcher with live gaze and controls. Unpause, look straight
+ahead for two minutes, then spend one minute scanning both MPDs and the
+TEDAC. Look for text shimmer, focus lag or a visible boundary during head
+turns. Exit DCS normally. Repeat with `dcs-vr-record --runway 6` to test
+frame reuse or `dcs-vr-record --runway 3` to test lower frame age.
+The argument applies only to that session. Compare matching
+full cockpit minutes and keep the moving and stationary observations
+separate. The recorder has no mission hook, so use the displayed start
+times to exclude loading. The timeline reports wake-to-latch age in ms.
 
 With the direct Beyond launcher installed and the previous VR session closed,
 run `dcs-vr-record`. Fly normally and exit DCS. The terminal prints one row
@@ -23,7 +40,7 @@ also running.
 
 ## Installed dependencies and port decisions
 
-Audit on December 29, 2026. The last logged flight was December 25. The
+Audit on December 29, 2026. The last logged flight with gaze was December 25. The
 [August guide](PUBLIC_GUIDE.md) documents the older fallback. The
 [launcher and GE11 patches](https://github.com/Specter242/dcs-linux-vr-ab9/tree/7b2b54f4)
 are on a separate branch. The deployed launcher also has local tuning.
@@ -41,7 +58,54 @@ are on a separate branch. The deployed launcher also has local tuning.
 | Supplementary effects | Saved Games LuaSocket exporter → localhost UDP 34399/34400 → Python profile and telemetry services, copied presets, serial/evdev. The installed Lua already skips unsupported gauge refreshes and backs off on refused telemetry sends. A Rust mixer would need identical replay, effect expiry, stop, arming and 15% cap tests. Leave motor behavior unchanged. The C probes are manual diagnostics. |
 | Non-rendering tools | Python eye health, quality profiles and feather installer, systemd user units, udev, native C OpenXR pose probe, jq, KScreen and updater run mainly at startup or on demand. Retain them. The old Python benchmark assumes a single GPU. The Rust sampler supports both AMD adapters. |
 
-## Where the time went
+## December 29 runway measurements
+
+**Keep 5 ms for now.** It averaged 74.62 fresh FPS with 43 repeated
+images in two minutes. At 6 ms, one run was better and one was worse
+than both 5 ms runs. The average increase was 0.07 fresh FPS at a cost
+of 0.93 ms in mean wake-to-latch age. At 3 ms, age fell by 1.50 ms and
+there were 26 additional repeats. No margin change was installed.
+
+| Run in order | App FPS | Fresh FPS | Repeats | Reuse | p99 completion interval | Mean age | p99 age |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 ms A | 74.72 | 74.57 | 24 | 0.53% | 16.24 ms | 19.79 ms | 33.15 ms |
+| 3 ms A | 74.75 | 74.50 | 30 | 0.67% | 16.36 ms | 17.85 ms | 32.29 ms |
+| 3 ms B | 74.63 | 74.32 | 39 | 0.87% | 16.37 ms | 18.62 ms | 34.25 ms |
+| 5 ms B | 74.82 | 74.68 | 19 | 0.42% | 16.39 ms | 19.67 ms | 32.34 ms |
+| 6 ms B | 74.65 | 74.52 | 29 | 0.64% | 16.52 ms | 21.10 ms | 34.81 ms |
+| 6 ms D | 74.92 | 74.87 | 8 | 0.18% | 15.61 ms | 20.24 ms | 24.31 ms |
+
+On Specdesk, each fresh launch of DCS 2.9.34.31370 loaded the same AH-64D
+Caucasus Runway Start mission. The first four measured runs used a byte-identical
+copy of the installed mission. The follow-up used the installed path.
+Capture began at 30 seconds of simulation time and lasted 60 seconds.
+The pilot used to establish process detection and two interrupted 6 ms
+launches (A and C) are excluded. The 6 ms runs were separate follow-ups to the
+5/3/3/5 sequence. Small differences can reflect run order and variance.
+
+The physical Beyond was stationary with Lighthouse tracking. The test
+prefix used fixed 40% focus, two 560² and two 968² views, FSR 0.80 and
+the usual desktop refresh rates. The 9070 XT at `0000:03:00.0` reported
+its VR power profile. Run averages spanned 64.9–65.9% GPU utilization
+and 13.52–13.77 GiB VRAM. A temporary Saved Games hook in the isolated prefix
+unpaused and exited the mission. This test disabled gaze, audio, controller
+access, force feedback and telemetry. The Rust process waiter ran in each
+case. This measures pacing in a light cockpit scene. It cannot measure
+the effect of the Rust helpers, head movement or a busy server.
+
+In the two 5 ms windows, the frames pending at a repeat averaged
+16.33–16.95 ms from begin to submission, compared with 11.59–11.70 ms
+for other completions. Wake to begin was also longer. From submission
+to observed completion, the corresponding means were 0.58–0.59 ms and
+0.65–0.66 ms. Investigate the earlier part of the frame first if the
+same pattern appears with live gaze. This interval can include GPU waits.
+The application timing alone cannot assign the delay to the CPU.
+
+The launcher logged one OpenXR `xrBeginFrame without xrWaitFrame`
+message during startup. Older launch logs also show it. It did not
+prevent rendering and its relationship to any repeat is unknown.
+
+## September 29 historical comparison
 
 The Rust decoder reproduced the saved metrics for all ten September 29
 AH-64D Caucasus runway windows. These were 60-second captures on DCS
@@ -55,7 +119,7 @@ a latency check.
 | 3 ms margin | 74.48 | 71.63 | 4.49% | 19.62 ms | 35.26 ms |
 
 The first 3 ms trial also had a 924 ms stall. Keep outliers visible. These
-results cannot predict how the current 5 ms configuration performs.
+results used a different DCS build and settings.
 
 At 2 ms, 202 of 401 repeated latches had the next non-discarded application
 frame complete within the following millisecond. One was already complete.
@@ -93,7 +157,7 @@ establish that shifting a deadline would have saved the frame.
    `DCS_GPU_POWER_PROFILE=auto dcs-vr-record`. Check actual clocks, load,
    VRAM and GTT during matched segments. On the clear repeat, mean VRAM
    was 14.52 GiB and mean GPU load 73.8%. Neither rules out short spikes.
-4. If post-submit delays still dominate, isolate the cost of one graphics
+4. If frame reuse remains high, isolate the cost of one graphics
    setting at a time. First compare FSR scale at fixed gaze settings. Then
    profile DXVK fence waits, GPU queues and the QuadViews resolve in an
    offline test. Change DXVK or the compositor only once the slow operation
