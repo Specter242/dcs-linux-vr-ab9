@@ -14,10 +14,10 @@ rendering, eye-driven focus, VIRPIL/MFG controls, native DCS force feedback on a
 MOZA AB9, automatic AB9 aircraft profiles, and supplementary effects generated
 from DCS telemetry.
 
-The last fully validated performance baseline was 74-76 delivered frames per
-second in the AH-64D on Syria at 75 Hz, with approximately 85% GPU utilization.
-That is a single-system observation, not a general benchmark. A later visual
-quality increase is described below but has not yet been re-benchmarked.
+The August AH-64D Syria test showed 74–76 FPS at 75 Hz with approximately
+85% GPU utilization. Its snapshot did not measure frame reuse. See the
+[updated VR measurements](VR_PERFORMANCE.md) for later Monado captures,
+the current runtime and the Rust tools.
 
 This is not turnkey yet because several community components still require
 manual installation and configuration. Eye-tracked foveation works end to end;
@@ -447,7 +447,8 @@ scenery detail, shadows, and clouds were intentionally left conservative until
 per-thread CPU and GPU frame times can be captured in a busy multiplayer Syria
 mission.
 
-Use the desktop's performance power profile for a dedicated gaming machine.
+Keep the desktop power profile fixed during comparisons. A September test
+found little change from selecting Performance on this system.
 Do not interpret low aggregate CPU utilization as CPU headroom: DCS can be
 limited by one render/simulation thread while most of a 16-thread processor is
 idle.

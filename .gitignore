@@ -36,3 +36,4 @@
 !dcs-runtime.patch
 !test_runtime.py
 !dcs-vr-record
+!VR_PERFORMANCE.md

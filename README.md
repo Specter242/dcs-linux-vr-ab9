@@ -12,11 +12,15 @@ for running standalone DCS World on Linux with:
 - automatic per-aircraft AB9 base profiles; and
 - bounded supplementary effects generated from DCS telemetry.
 
-The tested machine reached a fully validated 74-76 delivered FPS in an AH-64D
-on Syria at the Beyond's 75 Hz mode. This is one CachyOS/Radeon system, not a
-universal benchmark or an officially supported configuration.
+For the current GE-Proton 11 setup, see the [VR dependency review and Rust
+tools](VR_PERFORMANCE.md). Run `dcs-vr-record` to measure fresh frame delivery
+throughout a session. Normal launches leave recording off.
 
-## Tested system
+## Original August test system
+
+The AH-64D Syria test showed 74–76 FPS at 75 Hz. The original snapshot
+printed that observation without capturing compositor frame IDs. The later
+Monado measurements distinguish game throughput from fresh frames.
 
 | Component | Tested configuration |
 | --- | --- |
