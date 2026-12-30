@@ -1,3 +1,4 @@
+mod adaptive;
 mod fit;
 mod lids;
 mod training;
@@ -210,6 +211,11 @@ fn main() -> Result<()> {
     let dir = args
         .next()
         .context("Usage: dcs-gaze-calibrate NEW_OUTPUT_DIRECTORY")?;
+    if dir == "--replay-adaptive" {
+        let model = args.next().context("expected a frozen model")?;
+        ensure!(args.next().is_none(), "unexpected replay options");
+        return adaptive::replay(Path::new(&model));
+    }
     ensure!(args.next().is_none(), "expected a single output directory");
     let dir = Path::new(&dir);
     use std::os::unix::fs::DirBuilderExt;

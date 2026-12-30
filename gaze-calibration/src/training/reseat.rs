@@ -28,6 +28,7 @@ struct Observation {
     phase: &'static str,
     index: usize,
     scored: bool,
+    estimate: serde_json::Value,
 }
 
 #[derive(Default)]
@@ -35,6 +36,7 @@ struct Timeline {
     origin: Option<Instant>,
     rows: Vec<Observation>,
     first: usize,
+    tracker: Option<crate::adaptive::Tracker>,
 }
 
 impl Timeline {
@@ -45,20 +47,27 @@ impl Timeline {
         index: usize,
         scored: bool,
         batch: &[Frame],
-    ) {
+    ) -> Result<()> {
         let ms = now
             .duration_since(*self.origin.get_or_insert(now))
             .as_millis() as u64;
-        // Use one receive timestamp per burst. Never invent an interval
-        // between two packets polled on the same OpenXR frame.
-        self.rows
-            .extend(batch.iter().cloned().map(|frame| Observation {
+        // Only timestamps and frames enter the shadow estimator. No
+        // target, scoring or prompt state is available to the predictor.
+        for frame in batch {
+            let estimate = match &mut self.tracker {
+                Some(tracker) => tracker.step(ms, frame, false)?,
+                None => serde_json::Value::Null,
+            };
+            self.rows.push(Observation {
                 ms,
-                frame,
+                frame: frame.clone(),
                 phase,
                 index,
                 scored,
-            }));
+                estimate,
+            });
+        }
+        Ok(())
     }
 
     fn end_attempt(&mut self, accepted: bool) {
@@ -202,7 +211,7 @@ impl Check {
                 index,
                 (settle..settle + length).contains(&age),
                 &batch,
-            );
+            )?;
         }
         let Some(elapsed) = age.checked_sub(settle) else {
             if wink {
@@ -304,7 +313,7 @@ impl Check {
             data["post"] = json!(frames(&self.post));
             data["post_ms"] = json!(times(&self.post));
             data["timeline"] = serde_json::Value::Array(timeline.rows.iter().map(|row| json!({
-                "ms":row.ms, "frame":row.frame, "phase":row.phase, "index":row.index, "scored":row.scored,
+                "ms":row.ms, "frame":row.frame, "estimate":row.estimate, "phase":row.phase, "index":row.index, "scored":row.scored,
             })).collect());
         }
         write_capture(dir, &data)?;
@@ -324,7 +333,16 @@ pub(super) fn run(dir: &Path, rx: &UdpSocket, placement: &OsStr, adaptive: bool)
         "adaptive check requires DCS_GAZE_RESEAT=3"
     );
     let mut check = Check::new(placement);
-    check.timeline = adaptive.then(Timeline::default);
+    if adaptive {
+        let path = dir
+            .parent()
+            .expect("output directory")
+            .join("adaptive.json");
+        check.timeline = Some(Timeline {
+            tracker: Some(crate::adaptive::Tracker::load(&path)?),
+            ..Timeline::default()
+        });
+    }
     let session = xr::run(|ready| {
         let batch = receive(rx, WIDTH)?;
         check.frame(Instant::now(), ready, batch)

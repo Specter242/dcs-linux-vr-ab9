@@ -1,0 +1,443 @@
+//! Causal, diagnostic-only gaze estimates. The tracker sees one feature vector,
+//! its receipt time and an explicit initial calibration request. Target positions,
+//! wink prompts and future samples are never inputs.
+use crate::fit::{distance, fixation, percentile, Pair, Point};
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
+
+const N: usize = 222;
+const HOLD_MS: u64 = 120;
+const GAP_MS: u64 = 200;
+
+struct Linear(Vec<f64>);
+
+impl Linear {
+    fn read(value: &Value) -> Result<Self> {
+        let row: Vec<f64> = serde_json::from_value(value.clone())?;
+        ensure!(
+            row.len() == N + 1 && row.iter().all(|v| v.is_finite() && v.abs() < 1e7),
+            "invalid regression coefficients"
+        );
+        Ok(Self(row))
+    }
+    fn eval(&self, f: &[f32]) -> f64 {
+        self.0
+            .iter()
+            .zip(f)
+            .fold(self.0[N], |sum, (w, x)| sum + w * f64::from(*x))
+    }
+}
+
+struct Model {
+    correction: [[Linear; 2]; 2],
+    error: [Linear; 2],
+    wink: [Linear; 2],
+    recovery: Linear,
+}
+
+impl Model {
+    fn read(v: &Value) -> Result<Self> {
+        ensure!(
+            v["version"] == 1 && v["diagnostic_only"] == true,
+            "expected a diagnostic model"
+        );
+        let pair = |p: &Value| -> Result<[Linear; 2]> {
+            ensure!(
+                p.as_array().is_some_and(|a| a.len() == 2),
+                "expected two channels"
+            );
+            Ok([Linear::read(&p[0])?, Linear::read(&p[1])?])
+        };
+        let w = &v["gaze"]["weights"];
+        ensure!(
+            w.as_array().is_some_and(|a| a.len() == 2),
+            "expected two eyes"
+        );
+        Ok(Self {
+            correction: [pair(&w[0])?, pair(&w[1])?],
+            error: pair(&v["gaze"]["errors"])?,
+            wink: pair(&v["wink"]["wink_weights"])?,
+            recovery: Linear::read(&v["wink"]["recovery_weights"])?,
+        })
+    }
+}
+
+#[derive(Default)]
+struct History {
+    time: Option<u64>,
+    closed: [bool; 2],
+    onset: Option<u64>,
+    reopened: Option<u64>,
+    bilateral: Option<u64>,
+    last: Option<Point>,
+    reference: Option<(Pair, Point)>,
+    relative: Point,
+    recent: VecDeque<(u64, Point)>,
+}
+
+impl History {
+    // The lid classifier can cross its threshold after the gaze estimate
+    // starts to move. Only rewind to an actually observed stable fixation.
+    // This look-back never delays the ordinary open-eye stream.
+    fn before_wink(&self, ms: u64) -> Option<Point> {
+        let points: Vec<_> = self
+            .recent
+            .iter()
+            .filter(|(at, _)| (100..=250).contains(&(ms - at)))
+            .map(|(_, p)| *p)
+            .collect();
+        if points.len() < 4 {
+            return None;
+        }
+        let center =
+            std::array::from_fn(|axis| percentile(points.iter().map(|p| p[axis]).collect(), 0.5));
+        let stable = points
+            .iter()
+            .filter(|&&p| distance(p, center) <= 2.)
+            .count();
+        (stable * 3 >= points.len() * 2).then_some(center)
+    }
+
+    fn observe(&mut self, ms: u64, point: Point) {
+        while self.recent.len() >= 48 || self.recent.front().is_some_and(|(t, _)| ms - t > 250) {
+            self.recent.pop_front();
+        }
+        if self.recent.back().is_none_or(|(t, _)| ms > *t) {
+            self.recent.push_back((ms, point));
+        }
+    }
+}
+
+pub struct Tracker {
+    model: Model,
+    offset: Pair,
+    history: History,
+    initial: Vec<Pair>,
+    count: usize,
+    anchored: Option<bool>,
+}
+
+fn translate(a: Point, delta: Point, scale: f64) -> Point {
+    std::array::from_fn(|j| a[j] + scale * delta[j])
+}
+
+fn mix(a: Point, b: Point, right: f64) -> Point {
+    std::array::from_fn(|j| right * a[j] + (1. - right) * b[j])
+}
+
+impl Tracker {
+    pub fn load(path: &Path) -> Result<Self> {
+        let data = std::fs::read(path)?;
+        ensure!(data.len() < 4_000_000, "oversized model");
+        Self::new(&serde_json::from_slice(&data)?)
+    }
+
+    fn new(v: &Value) -> Result<Self> {
+        Ok(Self {
+            model: Model::read(v)?,
+            history: History::default(),
+            offset: Pair::default(),
+            initial: Vec::with_capacity(160),
+            count: 0,
+            anchored: None,
+        })
+    }
+
+    fn finish_center(&mut self) {
+        self.anchored = Some(false);
+        if self.initial.len() * 5 >= self.count * 3 {
+            if let Some((center, _)) = fixation(&self.initial) {
+                if center.iter().flatten().all(|v| v.abs() <= 8.) {
+                    self.offset = center;
+                    self.anchored = Some(true);
+                }
+            }
+        }
+        self.initial.clear();
+        self.history = History::default();
+    }
+
+    pub fn step(&mut self, ms: u64, f: &[f32], center: bool) -> Result<Value> {
+        ensure!(
+            f.len() == N && f.iter().all(|v| v.is_finite()),
+            "invalid feature frame"
+        );
+        ensure!(
+            self.history.time.is_none_or(|t| t <= ms),
+            "time moved backwards"
+        );
+        if !center && self.count > 0 && self.anchored.is_none() {
+            self.finish_center();
+        }
+        if self.history.time.is_some_and(|t| ms - t > GAP_MS) {
+            self.history = History::default();
+            if self.anchored.is_none() {
+                self.initial.clear();
+                self.count = 0;
+            }
+        }
+        // Estimate the full correction from camera features for every frame.
+        // Clamp extrapolation. Never infer center from a stationary eye.
+        let predicted: Pair = std::array::from_fn(|eye| {
+            std::array::from_fn(|axis| {
+                let raw = (f64::from(f[3 * eye + 1 - axis]) - 0.5) * 90.;
+                (raw + self.model.correction[eye][axis].eval(f).clamp(-25., 25.)).clamp(-45., 45.)
+            })
+        });
+        let wink = self.model.wink.each_ref().map(|w| w.eval(f));
+        if center {
+            ensure!(
+                self.anchored.is_none() && self.count < 1024,
+                "unexpected center request"
+            );
+            self.count += 1;
+            if f[2] <= 0.35 && f[5] <= 0.35 && wink.iter().all(|&v| v < 0.5) {
+                self.initial.push(predicted);
+            }
+        }
+        let h = &mut self.history;
+        let dt = h.time.map_or(0, |t| ms - t);
+        h.time = Some(ms);
+        let mut eyes: Pair = std::array::from_fn(|i| translate(predicted[i], self.offset[i], -1.));
+        let strength = self.model.recovery.eval(f);
+        let error = self
+            .model
+            .error
+            .each_ref()
+            .map(|w| w.eval(f).clamp(0.5, 15.));
+        for i in 0..2 {
+            h.closed[i] = wink[i] >= if h.closed[i] { 0.40 } else { 0.55 } || f[3 * i + 2] >= 0.65;
+        }
+        let closing = h.closed.iter().any(|&x| x);
+        if closing {
+            if h.onset.is_none() {
+                h.last = h.before_wink(ms).or(h.last);
+                h.recent.clear();
+            }
+            h.onset.get_or_insert(ms);
+            if h.closed == [true, true] {
+                h.bilateral = Some(ms);
+                h.reference = None;
+            }
+            h.reopened = None;
+            h.relative = [0.; 2];
+        } else if h.onset.take().is_some() {
+            h.reopened = Some(ms);
+            h.bilateral = None;
+            h.reference = None;
+        }
+        let recovery_age = h.reopened.map(|t| ms - t);
+        let recovering =
+            recovery_age.is_some_and(|age| age < 180 || (age <= 25000 && strength >= 0.5));
+        let confidence: Point = std::array::from_fn(|i| {
+            if h.closed[i] {
+                0.
+            } else {
+                // The two eyes can agree on a large post-wink error.
+                // Confidence is a relative score, never a probability.
+                let reliability = if recovering || closing { 0.25 } else { 1. };
+                reliability / (1. + (error[i] / 3.).powi(2))
+            }
+        });
+        let weight = match h.closed {
+            [true, false] => 0.,
+            [false, true] => 1.,
+            [true, true] => 0.5,
+            _ => (confidence[0] / (confidence[0] + confidence[1])).clamp(0.12, 0.88),
+        };
+        // Estimate only slow *relative* misalignment between eyes. Common
+        // motion passes through immediately. Keep vergence out of the yaw axis.
+        if !closing && !recovering {
+            let diff = (eyes[0][1] - eyes[1][1]).clamp(-6., 6.);
+            h.relative[1] += (diff - h.relative[1]) * (1. - (-(dt as f64) / 600.).exp());
+            // Adjust only the less reliable channel, without injecting
+            // a discontinuity when the forecast ordering changes.
+            eyes[0][1] -= h.relative[1] * (1. - 2. * weight).max(0.);
+            eyes[1][1] += h.relative[1] * (2. * weight - 1.).max(0.);
+        }
+        let direct = mix(eyes[0], eyes[1], weight);
+        let mut output = direct;
+        let mut held = false;
+        if let (Some(start), Some(last)) = (h.onset, h.last) {
+            // Both eyes may briefly disappear during a wink. Do not use
+            // the first partially open frame as the new motion origin.
+            // The extra settling period is bounded from the original onset.
+            let settling = h.closed != [true, true]
+                && ms - start < 300
+                && h.bilateral.is_some_and(|at| ms - at < 150);
+            if ms - start < HOLD_MS || settling {
+                output = last;
+                held = true;
+            } else if h.closed != [true, true] {
+                // The open eye also jumps during a wink. Track its relative
+                // motion after the short hold instead of copying its angle.
+                let (origin, anchor) = *h.reference.get_or_insert((eyes, last));
+                let i = usize::from(h.closed[0]);
+                output = translate(anchor, translate(eyes[i], origin[i], -1.), 1.);
+            } else {
+                // With neither eye available, report zero confidence. Avoid
+                // following a closed-eye estimate or pinning a stale point.
+                output = mix(last, [0.; 2], (-(dt as f64) / 180.).exp());
+                h.reference = None;
+            }
+        }
+        // Limit a transient release jump without blocking sustained motion.
+        if recovery_age.is_some_and(|age| age < 150) {
+            if let Some(last) = h.last {
+                let limit = dt as f64 * 0.20;
+                let jump = distance(output, last);
+                if jump > limit {
+                    output = mix(output, last, limit / jump);
+                }
+            }
+        }
+        output = output.map(|x| x.clamp(-45., 45.));
+        if !closing {
+            h.observe(ms, output);
+        }
+        h.last = Some(output);
+        Ok(
+            json!({"eyes":eyes,"xy":output,"confidence":confidence,"right_weight":weight,
+            "closed":h.closed,"held":held,"recovering":recovering,"anchored":self.anchored,
+            "error":error,"wink":wink,"recovery_score":strength}),
+        )
+    }
+}
+
+// Binary records on stdin contain only time, one calibration bit and 222
+// float32 features. No target labels or expression cues enter the estimator.
+pub fn replay(path: &Path) -> Result<()> {
+    let mut tracker = Tracker::load(path)?;
+    let mut reader = BufReader::new(std::io::stdin().lock());
+    let mut writer = BufWriter::new(std::io::stdout().lock());
+    let mut buf = [0u8; 9 + 4 * N];
+    let mut frame = [0f32; N];
+    while reader.read(&mut buf[..1])? != 0 {
+        reader
+            .read_exact(&mut buf[1..])
+            .context("truncated replay")?;
+        let ms = u64::from_le_bytes(buf[..8].try_into()?);
+        ensure!(buf[8] <= 1, "invalid anchor flag");
+        for (v, b) in frame.iter_mut().zip(buf[9..].chunks_exact(4)) {
+            *v = f32::from_le_bytes(b.try_into()?);
+        }
+        serde_json::to_writer(&mut writer, &tracker.step(ms, &frame, buf[8] == 1)?)?;
+        writeln!(writer)?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn test_model() -> Value {
+        let zero = vec![0.; N + 1];
+        let mut lid = [zero.clone(), zero.clone()];
+        lid[0][2] = 1.;
+        lid[1][5] = 1.;
+        let mut x = zero.clone();
+        x[6] = -1.;
+        let mut e = zero.clone();
+        e[7] = 1.;
+        json!({"version":1,"diagnostic_only":true,
+            "gaze":{"weights":[[x,zero],[zero,zero]],"errors":[e,zero]},
+            "wink":{"wink_weights":lid,"recovery_weights":zero}})
+    }
+    fn sample(x: f32) -> [f32; N] {
+        let mut f = [0.; N];
+        f[0] = 0.5;
+        f[1] = 0.5 + x / 90.;
+        f[3] = f[0];
+        f[4] = f[1];
+        f
+    }
+    #[test]
+    fn static_glance_does_not_become_center_and_low_quality_eye_loses_weight() {
+        let mut t = Tracker::new(&test_model()).unwrap();
+        for i in 0..100 {
+            t.step(20 * i, &sample(3.), true).unwrap();
+        }
+        for i in 100..500 {
+            let mut f = sample(11.);
+            f[6] = 1.;
+            f[7] = 12.;
+            let v = t.step(20 * i, &f, false).unwrap();
+            assert_eq!(v["anchored"], true);
+            assert!(v["right_weight"].as_f64().unwrap() < 0.2);
+            assert!((v["xy"][0].as_f64().unwrap() - 8.).abs() < 0.25);
+        }
+    }
+    #[test]
+    fn hold_is_bounded_and_motion_resumes() {
+        let mut t = Tracker::new(&test_model()).unwrap();
+        t.step(0, &sample(4.), false).unwrap();
+        let mut f = sample(23.);
+        f[2] = 0.8;
+        for ms in [10, 60, 120, 130, 140] {
+            let v = t.step(ms, &f, false).unwrap();
+            assert_eq!(v["held"], ms < 130);
+            assert!((v["xy"][0].as_f64().unwrap() - 4.).abs() < 0.001);
+        }
+        f[4] += 0.1;
+        let v = t.step(165, &f, false).unwrap();
+        assert!((v["xy"][0].as_f64().unwrap() - 13.).abs() < 0.001);
+        let v = t.step(180, &sample(0.), false).unwrap();
+        assert_eq!(v["recovering"], true);
+        let v = t.step(390, &sample(-8.), false).unwrap();
+        assert_eq!(v["recovering"], false);
+        assert!((v["xy"][0].as_f64().unwrap() + 8.).abs() < 0.001);
+        assert!(t.step(380, &f, false).is_err());
+    }
+    #[test]
+    fn rewind_requires_a_stable_pre_wink_history() {
+        let mut t = Tracker::new(&test_model()).unwrap();
+        for ms in (0..200).step_by(20) {
+            t.step(ms, &sample(5.), false).unwrap();
+        }
+        t.step(200, &sample(12.), false).unwrap();
+        let mut wink = sample(18.);
+        wink[5] = 1.;
+        let v = t.step(240, &wink, false).unwrap();
+        assert!((v["xy"][0].as_f64().unwrap() - 5.).abs() < 0.01);
+        let mut history = History::default();
+        for i in 0..10 {
+            history.observe(i * 20, [3. * i as f64, 0.]);
+        }
+        assert!(history.before_wink(200).is_none());
+    }
+
+    #[test]
+    fn brief_bilateral_blink_does_not_become_monocular_motion_origin() {
+        let mut t = Tracker::new(&test_model()).unwrap();
+        t.step(0, &sample(1.), false).unwrap();
+        let mut wink = sample(20.);
+        wink[5] = 1.;
+        t.step(10, &wink, false).unwrap();
+        wink[2] = 1.;
+        t.step(115, &wink, false).unwrap();
+        wink[2] = 0.1;
+        assert_eq!(t.step(150, &wink, false).unwrap()["held"], true);
+        wink[1] = 0.5;
+        let settled = t.step(300, &wink, false).unwrap();
+        assert_eq!(settled["held"], false);
+        assert!((settled["xy"][0].as_f64().unwrap() - 1.).abs() < 0.01);
+    }
+
+    #[test]
+    fn bad_anchor_and_malformed_inputs() {
+        let mut v = test_model();
+        let mut t = Tracker::new(&v).unwrap();
+        for i in 0..100 {
+            t.step(i * 20, &sample(10.), true).unwrap();
+        }
+        assert_eq!(t.step(2000, &sample(1.), false).unwrap()["anchored"], false);
+        assert!(t.step(2001, &[f32::NAN; N], false).is_err());
+        assert!(t.step(2002, &[0.; N - 1], false).is_err());
+        v["gaze"]["weights"][0][0] = json!([0]);
+        assert!(Tracker::new(&v).is_err());
+    }
+}
