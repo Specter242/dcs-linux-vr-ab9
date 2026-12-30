@@ -53,19 +53,33 @@ def session(model):
     return ort.InferenceSession(model.SerializeToString(), options, providers=["CPUExecutionProvider"])
 
 
-def probe_model(path):
+def expression_slots(model):
+    names = json.loads({p.key: p.value for p in model.metadata_props}["blendshape_names"])
+    requested = [eye+"Eye"+shape for eye in EYES for shape in ("Squint", "Widen")]
+    require(all(names.count(key) == 1 for key in requested), "Missing or ambiguous wink outputs")
+    return [names.index(key) for key in requested]
+
+
+def probe_model(path, *, expressions=False):
     model, heads = load(path)
     graph = model.graph
     # The isolated collector expects six raw angles/lids followed by both
     # gaze embeddings in the very same packet. No images or extra inference.
     graph.initializer.append(numpy_helper.from_array(np.asarray(SLOTS, dtype=np.int64), "dcs_slots"))
+    parts = ["dcs_raw", *(n.input[0] for n in heads)]
+    if expressions:
+        indices = np.asarray(expression_slots(model), dtype=np.int64)
+        graph.initializer.append(numpy_helper.from_array(indices, "dcs_lid_slots"))
+        graph.node.append(helper.make_node("Gather", [graph.output[0].name, "dcs_lid_slots"],
+                                           ["dcs_lids"], axis=1))
+        parts.append("dcs_lids")
     graph.node.extend([
         helper.make_node("Gather", [graph.output[0].name, "dcs_slots"], ["dcs_raw"], axis=1),
-        helper.make_node("Concat", ["dcs_raw", *(n.input[0] for n in heads)], ["training"], axis=1)
+        helper.make_node("Concat", parts, ["training"], axis=1)
     ])
     del graph.output[:]
     graph.output.append(helper.make_tensor_value_info("training", onnx.TensorProto.FLOAT,
-                                                     ["batch_size", 218]))
+                                                     ["batch_size", 222 if expressions else 218]))
     # Suppress named-output remapping on this temporary graph only.
     del model.metadata_props[:]
     onnx.checker.check_model(model)
@@ -96,14 +110,17 @@ def raw_angles(frames):
     return (frames[:, [1, 0, 4, 3]].reshape(-1, 2, 2)-0.5)*90
 
 
-def verify_probe(base, probe):
+def verify_probe(base, probe, *, expressions=False):
     original = session(base)
     tapped = session(probe)
     weights = [coefficients(base)] * 2
     for x in inputs():
-        expected = original.run(None, {"input": x})[0][:, SLOTS]
+        expected = original.run(None, {"input": x})[0]
         data = tapped.run(None, {"input": x})[0]
-        np.testing.assert_allclose(data[:, :6], expected, atol=2e-6)
+        np.testing.assert_allclose(data[:, :6], expected[:, SLOTS], atol=2e-6)
+        require(data.shape == (1, 222 if expressions else 218), "Wrong probe frame width")
+        if expressions:
+            np.testing.assert_allclose(data[:, 218:], expected[:, expression_slots(base)], atol=2e-6)
         np.testing.assert_allclose(angles(data, weights), raw_angles(data), atol=0.0001)
 
 
@@ -312,14 +329,15 @@ def train(path, run):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["probe", "train", "legacy"])
+    parser.add_argument("action", choices=["probe", "probe-quick", "train", "legacy"])
     parser.add_argument("model", type=Path)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
-    if args.action == "probe":
-        probe = probe_model(args.model)
-        verify_probe(load(args.model)[0], probe)
+    if args.action in ("probe", "probe-quick"):
+        extra = args.action == "probe-quick"
+        probe = probe_model(args.model, expressions=extra)
+        verify_probe(load(args.model)[0], probe, expressions=extra)
         write(args.directory / "probe.onnx", probe.SerializeToString())
     elif args.action == "train":
         try:

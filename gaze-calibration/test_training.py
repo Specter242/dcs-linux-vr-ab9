@@ -38,6 +38,12 @@ class Training(unittest.TestCase):
         result = g.errors(points, np.zeros((1, 2)), np.array([[0., 0.35]]))
         self.assertAlmostEqual(result[2, 0], np.hypot(6.75, 10/1.65))
 
+    def test_expression_probe(self):
+        probe = g.probe_model(self.path, expressions=True)
+        g.verify_probe(self.base, probe, expressions=True)
+        with self.assertRaises(ValueError):
+            g.verify_probe(self.base, probe)
+
     def test_probe_and_export(self):
         g.verify_probe(self.base, g.probe_model(self.path))
         x = self.simulate([2, -3])
