@@ -3,10 +3,12 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import os
 import json
 import runpy
 
-launcher = runpy.run_path(str(Path(__file__).with_name("run-calibration")))
+with patch.dict(os.environ, XDG_RUNTIME_DIR=tempfile.gettempdir()):
+    launcher = runpy.run_path(str(Path(__file__).with_name("run-calibration")))
 inputs = launcher["quick_inputs"]
 sha = launcher["digest"]
 

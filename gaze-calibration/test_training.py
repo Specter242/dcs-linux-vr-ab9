@@ -77,6 +77,21 @@ class Training(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     g.train(self.path, run)
 
+    def test_reject_drift_before_training(self):
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d)
+            meta = dict(model_verified=True, source_sha256=g.sha(self.path), passes=1)
+            (run / "session.json").write_text(json.dumps(meta))
+            (run / "result").mkdir()
+            frames = self.simulate([0, 0])
+            frames[-1] = self.simulate([0, 3])[-1]
+            data = dict(targets_deg=self.targets.tolist(), training_targets=25,
+                        grid=[[row.tolist()]*16 for row in frames])
+            (run / "result/training.json").write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "center drift"):
+                g.train(self.path, run)
+            self.assertFalse((run / "gaze-candidate.onnx").exists())
+
     def test_no_gain_and_center_drift(self):
         for shift in (0, 6):
             x = self.simulate([0, 0])

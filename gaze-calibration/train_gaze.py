@@ -255,6 +255,16 @@ def read_pass(folder, base, *, diagnostic_gaps=False):
     return targets, grid
 
 
+def center_span(centers):
+    """Largest pairwise displacement in degrees within a recording, per eye."""
+    return np.linalg.norm(centers[:, None] - centers[None, :], axis=-1).max(axis=(0, 1))
+
+
+def raw_span(grid):
+    return center_span(np.array([np.median(raw_angles(grid[j]), axis=0)
+                                 for j in (0, 25, 36)]))
+
+
 def evaluate(targets, grid, weights, start):
     missing = [i+1 for i, block in enumerate(grid) if block is None]
     reasons = ["insufficient open-eye coverage"] if missing else []
@@ -278,7 +288,7 @@ def evaluate(targets, grid, weights, start):
             scatter.append(np.quantile(np.linalg.norm(pred-center, axis=2), 0.90,
                                        axis=0, method="inverted_cdf"))
         centers = np.asarray(estimates)[center_indices]
-        span = np.max(np.linalg.norm(centers[:, None]-centers[None, :], axis=3), axis=(0, 1))
+        span = center_span(centers)
         return (errors(np.asarray(estimates)[start:], targets[start:], lids),
                 span, np.asarray(scatter))
     before, drift, noise = summarize(raw_angles)
@@ -305,6 +315,7 @@ def train(path, run):
             and metadata["passes"] in (1, 2), "Training model or session mismatch")
     base, _ = load(path)
     targets, grid = read_pass(run / "result", base)
+    require(np.all(raw_span(grid) <= 2), "Training recording exceeds 2 degrees of center drift")
     # Each target gets equal weight regardless of delivered frame count.
     x = np.concatenate(grid[:25])
     y = np.repeat(targets[:25], [len(b) for b in grid[:25]], axis=0)

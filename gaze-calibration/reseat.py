@@ -22,23 +22,13 @@ def read_session(path, model, base, *, diagnostic_gaps=False):
     return meta["camera_sha256"], blocks
 
 
-def center_span(centers):
-    """Largest pairwise displacement in degrees within a recording, per eye."""
-    return np.linalg.norm(centers[:, None] - centers[None, :], axis=-1).max(axis=(0, 1))
-
-
-def raw_span(grid):
-    return center_span(np.array([np.median(g.raw_angles(grid[j]), axis=0)
-                                 for j in (0, 25, 36)]))
-
-
 def fit_stable(base, targets, grids, shift_penalty):
     """Penalize motion within a fixation, across camera shifts and at repeated centers."""
     g.require(len(grids) >= 2, "At least two recordings are needed")
     # Inter-pass offsets are expected. Drift during a pass can instead teach
     # the solver to flatten the response in the direction of the target sweep.
     for i, grid in enumerate(grids, 1):
-        span = raw_span(grid)
+        span = g.raw_span(grid)
         g.require(np.all(span <= 2), f"Recording {i} exceeds 2 degrees of center drift "
                   f"(right {span[0]:.2f}, left {span[1]:.2f})")
     initial = g.coefficients(base).T

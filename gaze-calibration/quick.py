@@ -34,7 +34,7 @@ def prepare(model, first_session, frozen, destination):
     count = [len(block) for block in grid[:25]]
     weights = g.fit(base, np.repeat(targets[:25], count, axis=0), np.concatenate(grid[:25]),
                     np.concatenate([np.full(n, 1/n) for n in count]))
-    span = reseat.raw_span(grid)
+    span = g.raw_span(grid)
     save(destination, dict(version=1, diagnostic_only=True, source_sha256=g.sha(model),
                            camera_sha256=camera, first_sha256=g.sha(path / "training.json"),
                            first_span_deg=span.tolist(), first_drift=bool(np.any(span > 2)),
@@ -162,7 +162,7 @@ def compare(weights, opened, targets, pooled):
         reasons.append("insufficient open-eye coverage")
     span = None
     if all(i in opened for i in CENTERS):
-        span = reseat.center_span(np.array([estimates[i] for i in CENTERS])).tolist()
+        span = g.center_span(np.array([estimates[i] for i in CENTERS])).tolist()
         if max(span) > 2:
             reasons.append("center drift exceeds 2 degrees")
     if any(np.any(v > 3) for v in spreads.values()):
