@@ -6,7 +6,7 @@ import socket
 import tempfile
 
 runtime = Path(os.environ['XDG_RUNTIME_DIR'])
-target = runtime / 'dcs-eye-tracking/center.sock'
+target = runtime / 'dcs-panel-center.sock'
 with tempfile.TemporaryDirectory(dir=runtime) as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
     sock.settimeout(4)
     sock.bind(str(Path(tmp) / 'reply'))

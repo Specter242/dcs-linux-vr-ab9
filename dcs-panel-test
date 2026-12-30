@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Run one reversible AH-64D panel comparison on Specdesk."""
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import select
+import shutil
+import signal
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+HOME = Path.home()
+BIN = HOME / ".local/bin"
+RUNTIME = Path(os.environ["XDG_RUNTIME_DIR"])
+SAVED = HOME / "Games/dcs-linux/prefix-ge11/pfx/drive_c/users/steamuser/Saved Games/DCS"
+QUALITY = runpy.run_path(str(BIN / "dcs-vr-quality"))
+GAZE = runpy.run_path(str(BIN / "dcs-gaze-session"))
+KEYS = ("Upscaling", "Scaling", "anisotropy")
+
+
+def current(text):
+    section = text.split('["graphics"]', 1)[1].split('["miscellaneous"]', 1)[0]
+    settings = {}
+    for key in KEYS:
+        match = re.findall(r'\["' + key + r'"\]\s*=\s*("[^"\n]*"|[-+0-9.eE]+)', section)
+        if len(match) != 1:
+            raise ValueError(f"Unrecognized graphics entry for {key}")
+        settings[key] = json.loads(match[0])
+    return settings
+
+
+def settings(mode):
+    return {"Upscaling": "OFF" if mode == "native" else "FSR", "Scaling": .8,
+            "anisotropy": 4}
+
+
+def idle():
+    for pattern in (["-x", "DCS.exe|DCS_updater.exe|monado-service|vrserver|go-bsb-cams|go-bsb-cams-dcs"],
+                    ["-if", r"^[A-Z]:.*[\\/]DCS\.exe(\s|$)"]):
+        if sp.run(["pgrep", *pattern], stdout=sp.DEVNULL).returncode != 1:
+            raise SystemExit("Close DCS, VR and camera services before a panel test.")
+
+
+@contextlib.contextmanager
+def graphics(path, mode, backup):
+    before = path.read_text()
+    original = current(before)
+    desired = settings(mode)
+    edited = QUALITY["update_graphics"](before, desired)
+    if current(edited) != desired:
+        raise ValueError("Unable to stage the requested graphics settings")
+    shutil.copy2(path, backup / "options-before.lua")
+    (backup / "trial.json").write_text(json.dumps(dict(before=original, requested=desired)))
+    QUALITY["atomic_write"](path, edited)
+    try:
+        yield
+    finally:
+        # DCS may rewrite the options file. Preserve unrelated and manual changes.
+        now = path.read_text()
+        values = current(now)
+        restore = {k: original[k] for k in KEYS if values[k] == desired[k] != original[k]}
+        if restore:
+            QUALITY["atomic_write"](path, QUALITY["update_graphics"](now, restore))
+        if current(path.read_text()) != original:
+            print(f"New settings preserved. Original options backed up in {backup}", file=sys.stderr)
+
+
+def test_launcher():
+    # The separate tracker owns its camera for this run only. Avoid running
+    # the stock service too. No edits to the installed launcher or game.
+    source = (BIN / "dcs-linux").read_text()
+    assignment = 'readonly DCS_EYE_TRACKING="$default_eye_helper"'
+    if source.count(assignment) != 1:
+        raise ValueError("Eye helper changed. Check the installed launcher before testing.")
+    return source.replace(assignment, 'readonly DCS_EYE_TRACKING=""')
+
+
+def wait_ready(cam, proc, status, trigger):
+    deadline = time.monotonic() + 35
+    with contextlib.ExitStack() as stack:
+        fds = [os.pidfd_open(p.pid) for p in (cam, proc)]
+        for fd in fds:
+            stack.callback(os.close, fd)
+        while time.monotonic() < deadline:
+            if status.exists() and trigger.is_socket():
+                r = json.loads(status.read_text())
+                if r["dfrMessagesSent"] > 0 and 0 <= time.time() - r["timestamp"] < 3:
+                    return
+            if select.select(fds, [], [], .1)[0]:
+                break
+    raise RuntimeError("No fresh gaze from the experimental tracker. Check the panel test logs.")
+
+
+@contextlib.contextmanager
+def optimized(logdir):
+    tracker, fast = GAZE["TRACKER"], GAZE["FAST"]
+    module = GAZE["CAM_MODULE"]
+    trigger = RUNTIME / "dcs-panel-center.sock"
+    if trigger.exists():
+        raise SystemExit("Test tracker socket already present")
+    with tempfile.TemporaryDirectory(dir=RUNTIME) as directory, contextlib.ExitStack() as stack:
+        tmp = Path(directory)
+        launcher = tmp / "dcs-linux"
+        launcher.write_text(test_launcher())
+        launcher.chmod(0o700)
+        cfg = tmp / "settings"
+        cfg.mkdir()
+        shutil.copyfile(GAZE["CONFIG"] / "LocalSettings.json", cfg / "LocalSettings.json")
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("BABALLONIA_", "DCS_GAZE_"))
+               and k not in ("WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
+        status = tmp / "status.json"
+        env.update(BABALLONIA_GAZE_STATUS_FILE=str(status), BABALLONIA_DCS_RECENTER=str(trigger))
+        camlog = stack.enter_context((logdir / "camera.log").open("xb"))
+        log = stack.enter_context((logdir / "tracker.log").open("xb"))
+        child = GAZE["child"]
+        cam = stack.enter_context(child([GAZE["CAMERAS"]["fast"], "--port", "8080"],
+                                          stdout=camlog, stderr=sp.STDOUT))
+        sp.run([BIN / "dcs-eye-tracking", "wait-camera"], check=True, timeout=20)
+        cmd = ["bwrap", "--die-with-parent", "--bind", "/", "/", "--dev", "/dev",
+               "--tmpfs", "/tmp", "--unshare-pid", "--proc", "/proc", "--bind", cfg, GAZE["CONFIG"],
+               "--ro-bind", fast / "Baballonia.dll", tracker / "Baballonia.dll",
+               "--ro-bind", fast / module, tracker / "Modules" / module,
+               "--", "xvfb-run", "-a", "./Baballonia.Desktop"]
+        stack.callback(trigger.unlink, missing_ok=True)
+        proc = stack.enter_context(child(cmd, cwd=tracker, env=env, stdout=log, stderr=sp.STDOUT))
+        wait_ready(cam, proc, status, trigger)
+        if f"{GAZE['model_path']()} initialization finished" not in (logdir / "tracker.log").read_text(errors="replace"):
+            raise RuntimeError("The selected eye model did not initialize")
+        yield {"DCS_PANEL_LAUNCHER": str(launcher)}
+        if cam.poll() is not None or proc.poll() is not None:
+            raise RuntimeError("Tracker stopped during the flight. Discard comparison.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["fsr", "native"])
+    parser.add_argument("--optimized", action="store_true", help="use temporary fast tracker and recenter")
+    parser.add_argument("--check", action="store_true", help="verify inputs without launching or writing settings")
+    parser.add_argument("--granted", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    path = SAVED / "Config/options.lua"
+    if os.environ.get("DCS_RUNTIME", "current") != "current" or os.environ.get("DCS_PREFIX_PATH"):
+        parser.error("Use the standard current DCS prefix for this comparison")
+    preview = QUALITY["update_graphics"](path.read_text(), settings(args.mode))
+    if args.optimized:
+        GAZE["check"]("fast")
+        test_launcher()
+        for name in ("Baballonia.dll", GAZE["CAM_MODULE"]):
+            if not (GAZE["FAST"] / name).is_file():
+                parser.error("Missing test tracker build")
+        if "DCS_PANEL_LAUNCHER" not in (BIN / "dcs-vr-record").read_text():
+            parser.error("Update the runway recorder first")
+    if args.check:
+        print("Proposed graphics", current(preview), "optimized tracker", args.optimized)
+        return
+    if not args.granted:
+        os.execlp("offload", "offload", "run", "--needs", "gpu", "--host", "specdesk",
+                  "--host-reason", "Beyond 2e cockpit clarity comparison on the same RX 9070 XT",
+                  "--label", "DCS: AH-64D panel test", "--", "systemd-run", "--user", "--scope",
+                  "--quiet", "--", sys.executable, str(Path(__file__).resolve()), "--granted", *sys.argv[1:])
+    if os.environ.get("OFFLOAD_HOST") != "local" or socket.gethostname().lower() != "specdesk":
+        parser.error("A local Specdesk GPU grant is required")
+    os.umask(0o077)
+    idle()
+    root = HOME / ".local/state/dcs-linux/panel"
+    root.mkdir(parents=True, exist_ok=True)
+    backup = Path(tempfile.mkdtemp(prefix=args.mode+"-", dir=root))
+    print(f"Panel test backup and logs in {backup}", flush=True)
+    env = dict(os.environ, DCS_PANEL_MODE=args.mode, DCS_PANEL_LOG=str(backup))
+    env.pop("DCS_PANEL_LAUNCHER", None)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    context = optimized(backup) if args.optimized else contextlib.nullcontext({})
+    with context as extra, graphics(path, args.mode, backup):
+        sp.run([BIN / "dcs-vr-record", "--runway", "5"], env=env | extra, check=True)
+
+
+if __name__ == "__main__":
+    main()

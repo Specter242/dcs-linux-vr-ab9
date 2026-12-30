@@ -36,10 +36,15 @@ run="$(mktemp -d "$root/$(date +%Y%m%dT%H%M%S)-XXXXXXXX")"
 printf 'Recording Monado timings in %s\n' "$run"
 # Keep a narrow list of requested overrides. An unset value means launcher default.
 jq -n 'env | {DCS_RUST_HELPERS, U_PACING_APP_MIN_MARGIN_MS, DCS_GPU_POWER_PROFILE,
-  DCS_DXVK_BINDING, DCS_DXVK_RELAXED_BARRIERS, DCS_WAYVR, DCS_RUNTIME}' > "$run/overrides.json"
+  DCS_DXVK_BINDING, DCS_DXVK_RELAXED_BARRIERS, DCS_WAYVR, DCS_RUNTIME, DCS_PANEL_MODE, DCS_PANEL_LOG, DCS_PANEL_LAUNCHER}' > "$run/overrides.json"
 sha256sum "$bin/dcs-linux" "$bin/dcs-input-sync" > "$run/launcher.sha256"
 status=0
-XRT_METRICS_FILE="$run/session.protobuf" "$bin/dcs-vr" "$@" || status=$?
+launch=("$bin/dcs-vr")
+if [[ -n "${DCS_PANEL_LAUNCHER:-}" ]]; then
+  launch=("$DCS_PANEL_LAUNCHER" monado)
+  sha256sum "$DCS_PANEL_LAUNCHER" >> "$run/launcher.sha256"
+fi
+XRT_METRICS_FILE="$run/session.protobuf" "${launch[@]}" "$@" || status=$?
 if ! "$bin/dcs-vr-metrics" timeline --metrics "$run/session.protobuf" --output "$run/timeline.json"; then
   printf 'No usable timeline. Check %s and the Monado log.\n' "$run" >&2
   if (( status == 0 )); then status=1; fi
