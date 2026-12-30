@@ -3,6 +3,8 @@
 import argparse
 import contextlib
 import ctypes
+import hashlib
+import json
 import os
 from pathlib import Path
 import select
@@ -19,7 +21,7 @@ HOME = Path.home()
 RUNTIME = Path(os.environ["XDG_RUNTIME_DIR"])
 ROOT = HOME / ".local/share/dcs-linux/eye-tracking"
 TRACKER = ROOT / "baballonia-20260929"
-CAMERA = ROOT / "bin/go-bsb-cams-dcs"
+CAMERAS = {"fast": ROOT / "bin/go-bsb-cams-dcs", "stock": ROOT / "bin/go-bsb-cams"}
 DLL = ROOT / "calibration/Baballonia.dll"
 PROGRAM = HOME / ".local/bin/dcs-gaze-calibrate"
 CONFIG = HOME / ".config/ProjectBabble/ApplicationData"
@@ -27,11 +29,24 @@ MONADO = Path("/usr/share/openxr/1/openxr_monado.json")
 STATE = HOME / ".local/state/dcs-linux/calibration"
 
 
-def check():
-    for path in [MONADO, CAMERA, DLL, PROGRAM, TRACKER / "Baballonia.Desktop",
+def model_path():
+    selected = json.loads((CONFIG / "LocalSettings.json").read_text()).get("EyeHome_EyeModel")
+    if not selected or not (TRACKER / selected).is_file():
+        raise SystemExit("Selected eye model missing. Refusing a silent fallback to the default model.")
+    return TRACKER / selected
+
+
+def digest(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def check(camera):
+    for path in [MONADO, CAMERAS[camera], DLL, PROGRAM, TRACKER / "Baballonia.Desktop",
                  TRACKER / "Baballonia.dll", CONFIG / "LocalSettings.json"]:
         if not path.is_file():
             raise SystemExit(f"Required calibration file missing: {path}")
+    model_path()
     for command in ["offload", "systemd-run", "monado-service", "dcs-xr-readiness",
                     "bwrap", "xvfb-run", "Xvfb"]:
         if not shutil.which(command):
@@ -84,14 +99,24 @@ def wait_socket(proc):
         os.close(fd)
 
 
-def acquire(run):
+def acquire(run, camera, passes):
     # This stage runs in a private network namespace. Keep all tracker writes
     # and UI separate from the user's real settings and desktop.
     env = dict(os.environ, BABALLONIA_DCS_CALIBRATION_STREAM="1")
     for key in ["WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "BABALLONIA_DCS_CALIBRATION_FILE",
                 "BABALLONIA_DCS_WINK_GUARD", "BABALLONIA_GAZE_STATUS_FILE"]:
         env.pop(key, None)
-    with child([CAMERA, "--port", "8080"], stdout=sp.PIPE, stderr=sp.STDOUT) as cam:
+    model = model_path()
+    binary = CAMERAS[camera]
+    metadata = {
+        "model": model.name, "model_sha256": digest(model),
+        "camera": camera, "camera_sha256": digest(binary),
+        "tracker_sha256": digest(DLL), "passes": passes, "model_verified": False,
+    }
+    manifest = run / "session.json"
+    manifest.write_text(json.dumps(metadata, indent=2))
+    tracker_log = run / "tracker.log"
+    with child([binary, "--port", "8080"], stdout=sp.PIPE, stderr=sp.STDOUT) as cam:
         os.set_blocking(cam.stdout.fileno(), False)
         banner = bytearray()
 
@@ -100,23 +125,38 @@ def acquire(run):
             return b"localhost:8080/stream" in banner
 
         wait_for(cam, cam.stdout, started, 15, "Beyond camera")
-        with child(["xvfb-run", "-a", "./Baballonia.Desktop"], env=env, cwd=TRACKER,
-                   stdout=sp.DEVNULL, stderr=sp.DEVNULL) as tracker:
+        with tracker_log.open("xb") as log, child(
+            ["xvfb-run", "-a", "./Baballonia.Desktop"], env=env, cwd=TRACKER,
+            stdout=log, stderr=sp.STDOUT
+        ) as tracker:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
                 probe.bind(("127.0.0.1", 19021))
                 probe.setblocking(False)
 
                 def received():
                     try:
-                        return len(probe.recv(25)) == 24
+                        if len(probe.recv(25)) != 24:
+                            return False
+                        messages = tracker_log.read_text(errors="replace")
+                        if "Does not exists, Loading default" in messages:
+                            raise SystemExit("Tracker fell back to its default model")
+                        return any(line.strip() == f"{model} initialization finished"
+                                   for line in messages.splitlines())
                     except BlockingIOError:
                         return False
 
                 wait_for(tracker, probe, received, 35, "Raw gaze stream")
-            sp.run([PROGRAM, run / "result"], timeout=260, check=True)
+            if digest(model) != metadata["model_sha256"]:
+                raise SystemExit("Eye model changed during startup")
+            metadata["model_verified"] = True
+            manifest.write_text(json.dumps(metadata, indent=2))
+            for number in range(1, passes + 1):
+                print(f"Fixation pass {number} of {passes}", flush=True)
+                output = "result" if number == 1 else f"result-{number}"
+                sp.run([PROGRAM, run / output], timeout=260, check=True)
 
 
-def session():
+def session(options):
     if os.environ.get("OFFLOAD_HOST") != "local" or socket.gethostname().lower() != "specdesk":
         raise SystemExit("Requires a local Specdesk GPU grant")
     if (RUNTIME / "monado_comp_ipc").exists() or sp.run([
@@ -139,10 +179,11 @@ def session():
             shutil.copyfile(CONFIG / "LocalSettings.json", Path(temp) / "LocalSettings.json")
             cmd = ["bwrap", "--die-with-parent", "--unshare-net", "--bind", "/", "/",
                    "--dev-bind", "/dev", "/dev", "--tmpfs", "/tmp",
+                   "--unshare-pid", "--proc", "/proc",
                    "--bind", temp, CONFIG, "--ro-bind", DLL, TRACKER / "Baballonia.dll",
-                   "--", sys.executable, HERE, "--acquire", run]
+                   "--", sys.executable, HERE, "--acquire", run, *options]
             with child(cmd) as box:
-                if box.wait(timeout=330):
+                if box.wait(timeout=590):
                     raise SystemExit("Calibration incomplete. Active settings are unchanged.")
 
 
@@ -154,22 +195,25 @@ def main():
     group.add_argument("--check", action="store_true", help="check files without starting VR")
     group.add_argument("--granted", action="store_true", help=argparse.SUPPRESS)
     group.add_argument("--acquire", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--camera", choices=CAMERAS, default="fast")
+    parser.add_argument("--passes", type=int, choices=[1, 2], default=1)
     args = parser.parse_args()
-    check()
+    check(args.camera)
+    options = ["--camera", args.camera, "--passes", str(args.passes)]
     if args.check:
         print("Calibration prerequisites found.")
     elif args.acquire:
         if os.environ.get("OFFLOAD_HOST") != "local":
             raise SystemExit("No active local grant")
-        acquire(args.acquire)
+        acquire(args.acquire, args.camera, args.passes)
     elif args.granted:
-        session()
+        session(options)
     else:
         os.execlp("offload", "offload", "run", "--needs", "gpu", "--host", "specdesk",
                   "--host-reason", "Physical Beyond 2e, eye cameras and Lighthouse",
                   "--label", "DCS: standalone gaze calibration", "--",
                   "systemd-run", "--user", "--scope", "--quiet", "--",
-                  sys.executable, str(HERE), "--granted")
+                  sys.executable, str(HERE), "--granted", *options)
 
 
 if __name__ == "__main__":

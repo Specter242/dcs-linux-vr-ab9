@@ -1,15 +1,22 @@
 # Beyond 2e fixation check
 
-Run `dcs-gaze-session` on Specdesk with the Beyond seated normally, both
+Run `dcs-gaze-session --camera fast --passes 2` on Specdesk with the Beyond seated normally, both
 Lighthouse stations green and DCS and SteamVR closed. Keep your head steady,
 look at the small white center of the ring with both eyes and follow it as
 it moves. Blink normally. The test advances automatically and usually takes
-about 32 seconds after tracking starts. It may hold a target longer if the
-readings are unstable. No controller or Fly button is involved.
+about 35 seconds per pass after tracking starts. Keep the headset in place
+through the brief gap between passes. The test may hold a target longer if
+the readings are unstable. No controller or Fly button is involved.
 
-The launcher uses the GPU queue, Monado and the fast camera build. A private
-network namespace keeps the camera and unfiltered gaze stream local to the
-test. Baballonia runs under Xvfb with a temporary settings copy and a
+Compare the passes for repeatability before applying anything. For the
+original camera comparison, run `dcs-gaze-session --camera stock`. The
+default is one pass with the fast streamer. The temporal model sees four
+frames, so different rates cover different amounts of eye movement.
+Keep each candidate with the model and camera build that produced it.
+
+The launcher uses the GPU queue and Monado. Private network and process
+namespaces isolate the camera and unfiltered gaze stream and clean up the
+tracker on cancellation. Baballonia runs under Xvfb with a temporary settings copy and a
 temporary bind mount of the patched assembly. The OpenXR runtime selection
 applies to the process. The test leaves normal launches, the personal ONNX
 model and the simulator installation unchanged.
@@ -25,8 +32,9 @@ doesn't model changes in convergence at other distances.
 
 The application samples after a settling period and rejects blinks,
 nonfinite packets, insufficient coverage and unstable fixations. Each target
-contributes one median reading. Eight new locations and two returns to
-center check the maps without refitting. These are conservative experimental
+contributes one median reading. Ten new locations, including two 17° below
+center, and two returns to center check the maps without refitting.
+These are conservative experimental
 thresholds, subject to validation on the physical headset.
 
 * Reject more than 2° of center movement on either channel.
@@ -36,8 +44,12 @@ thresholds, subject to validation on the physical headset.
 * Reject implausible transforms, including axis reversal or missing movement.
 
 The printout gives the private run directory under
-`~/.local/state/dcs-linux/calibration`. The calibrator saves `result/report.json`
-on completion and on handled session errors.
+`~/.local/state/dcs-linux/calibration`. Check `session.json` for the model
+filename, hashes of the model, tracker and camera, and confirmation of
+model startup from `tracker.log`. The launcher stops if the selected model
+is missing or the tracker falls back to its default. The calibrator saves
+`result/report.json` on completion and on handled session errors. The
+second pass uses `result-2/report.json`.
 No eye images or raw packet history are saved. Treat the report and profile
 as personal data. In the report, channel order follows the model. A physical
 left/right assignment needs a separate wink check.
@@ -46,14 +58,20 @@ left/right assignment needs a separate wink check.
   horizontal/vertical pairs. Positive angles point right and up.
 * `center_span_deg` measures the largest separation between those visits.
   `fixation_p90_radius_deg` measures within-target scatter per channel.
+* `targets_deg` and `median_deg` pair each target with the two channels'
+  readings. `median_closure` includes suspected blinks after settling.
+  `usable_median_closure` uses only frames with both eyes open.
+  `fitted_coefficients` preserves rejected maps for diagnosis once all
+  fitting targets have been completed. A singular fit has a null entry.
 * `failed_attempts` lists unstable or incomplete targets. Packet and
   suspected eye-closure counts include the settling time. Usable frames and
   scatter exclude it. A null radius means too few usable readings to assess
   stability. If three attempts fail on one target, the report gives the
   reason and the number of targets completed. No profile is written.
-* Rows in `raw_deg` and `corrected_deg` are channel one, channel two and their
-  midpoint. Columns are median, 90th percentile and maximum residual in
-  degrees. The midpoint approximates the receiver during steady fixation.
+* Rows in `raw_deg` and `corrected_deg` are channel one, channel two and the
+  combined gaze estimate. Columns are median, 90th percentile and maximum
+  residual in degrees. The estimate uses Baballonia's separate lid weighting
+  for pitch and yaw at steady fixation, without temporal smoothing.
   This test does not measure eye-to-photon latency or long-term drift.
 
 Only a passing run writes `result/candidate.json`. No profile activates
