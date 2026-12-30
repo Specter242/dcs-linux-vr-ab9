@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""Request one two-second fixation from the opt-in test tracker."""
+import os
+from pathlib import Path
+import socket
+import tempfile
+
+runtime = Path(os.environ['XDG_RUNTIME_DIR'])
+target = runtime / 'dcs-eye-tracking/center.sock'
+with tempfile.TemporaryDirectory(dir=runtime) as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+    sock.settimeout(4)
+    sock.bind(str(Path(tmp) / 'reply'))
+    try:
+        sock.connect(str(target))
+        print("Look straight ahead and keep both eyes open for two seconds.", flush=True)
+        sock.send(b'center')
+        result = sock.recv(32)
+    except OSError as error:
+        raise SystemExit(f"No response from the test tracker ({error}). Check its status.") from None
+    if result != b'applied':
+        raise SystemExit(f"Recenter {result.decode(errors='replace')}. Previous correction retained.")
+    print("Recenter applied until tracker exit or the next successful recenter.")

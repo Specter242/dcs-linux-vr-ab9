@@ -5,7 +5,7 @@ src=${1:?Pass the patched Baballonia source directory}
 tmp=$(mktemp -d)
 trap 'rm -rf -- "${tmp:?}"' EXIT
 inference="$src/src/Baballonia/Services/Inference"
-cp "$inference"/{DcsCalibration,WinkGuard}.cs "$tmp/"
+cp "$inference"/{DcsCalibration,DcsRecenter,WinkGuard}.cs "$tmp/"
 # The guard needs the calibrated visible eye before it copies that channel.
 awk '
     /_calibration.Process\(inferenceResult\)/ { calibration = NR }
@@ -40,6 +40,8 @@ static bool Near(float raw, double degrees) => Math.Abs((raw - 0.5) * 90 - degre
 const string stream = "BABALLONIA_DCS_CALIBRATION_STREAM";
 const string file = "BABALLONIA_DCS_CALIBRATION_FILE";
 Environment.SetEnvironmentVariable("DCS_GAZE_TRAINING", null);
+Environment.SetEnvironmentVariable("DCS_GAZE_RESEAT", null);
+Environment.SetEnvironmentVariable("BABALLONIA_DCS_RECENTER", null);
 Environment.SetEnvironmentVariable(stream, null);
 Environment.SetEnvironmentVariable(file, null);
 Check(DcsCalibration.FromEnvironment() == null, "opt-in");
@@ -144,6 +146,54 @@ Check(rx.Receive(capture) == 872 && BinaryPrimitives.ReadSingleLittleEndian(capt
       "features and labels share a single datagram");
 features[217] = float.NaN;
 Check(!training.Process(features), "nonfinite features");
+Environment.SetEnvironmentVariable("DCS_GAZE_RESEAT", "1");
+using var quick = DcsCalibration.FromEnvironment()!;
+float[] full = new float[222];
+original.CopyTo(full, 0);
+full[221] = .36f;
+Check(!quick.Process(new float[218]) && quick.Process(full), "quick packet width");
+byte[] datagram = new byte[889];
+Check(rx.Receive(datagram) == 888 && BinaryPrimitives.ReadSingleLittleEndian(datagram.AsSpan(884)) == .36f,
+      "extra expression channel");
+full[221] = float.NaN;
+Check(!quick.Process(full), "invalid expression");
+using var center = new DcsRecenter();
+static float[] Fixation() => [0.55f, 0.46f, .05f, .45f, .57f, .06f];
+center.Begin(0);
+for (int i=0; i<2000; i+=20) Check(center.Update(Fixation(), i) == null, "early recenter");
+var corrected = Fixation();
+Check(center.Update(corrected, 2000) == true, "accepted fixation");
+foreach (int j in new[]{0,1,3,4}) Check(Near(corrected[j], 0), "per-eye offset");
+Check(corrected[2] == .05f && corrected[5] == .06f, "unchanged closures");
+foreach (string fault in new[]{"drift","blink","offset","gap"})
+{
+    center.Begin(0);
+    for (int i=0; i<2000; i+=20)
+    {
+        if (fault == "gap") break;
+        var f = Fixation();
+        if (fault == "offset") f[1] = .61f;
+        if (fault == "blink") f[2] = .7f;
+        if (fault == "drift" && i>1000) f[0] = .45f;
+        center.Update(f,i);
+    }
+    corrected = Fixation();
+    Check(center.Update(corrected,2000)==false && Near(corrected[1],0), "retained offset after "+fault);
+}
+Environment.SetEnvironmentVariable("BABALLONIA_DCS_RECENTER", "center.sock");
+try { DcsCalibration.FromEnvironment(); throw new Exception("live recenter during capture"); }
+catch (InvalidDataException) { }
+Environment.SetEnvironmentVariable(stream, null);
+using var live = DcsCalibration.FromEnvironment()!;
+using var peer = new Socket(AddressFamily.Unix, SocketType.Dgram, ProtocolType.Unspecified);
+peer.Bind(new UnixDomainSocketEndPoint("reply.sock"));
+peer.ReceiveTimeout = 1000;
+for (int i=0;i<2;i++)
+{
+    peer.SendTo("center"u8, new UnixDomainSocketEndPoint("center.sock"));
+    Check(live.Process(Fixation()), "trigger");
+}
+Check(peer.Receive(packet)==4 && packet[..4].SequenceEqual("busy"u8), "busy while collecting");
 Console.WriteLine("Passed schema, affine and quadratic correction, winks, raw loopback, invalid input and opt-in checks.");
 CS
 dotnet run -c Release --property:NuGetAudit=false --disable-build-servers

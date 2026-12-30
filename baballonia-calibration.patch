@@ -34,7 +34,7 @@
          TryDisposeObject(ImageConverter);
 --- /dev/null
 +++ b/src/Baballonia/Services/Inference/DcsCalibration.cs
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,139 @@
 +using System;
 +using System.Buffers.Binary;
 +using System.IO;
@@ -54,19 +54,26 @@
 +    private readonly Eye[]? _eyes;
 +    private readonly Socket? _stream;
 +    public bool Training { get; }
++    private readonly int _width;
++    private readonly DcsRecenter? _recenter;
 +    private static readonly IPEndPoint Destination = new(IPAddress.Loopback, 19021);
 +
 +    public static DcsCalibration? FromEnvironment()
 +    {
 +        bool stream = Environment.GetEnvironmentVariable("BABALLONIA_DCS_CALIBRATION_STREAM") == "1";
 +        string? file = Environment.GetEnvironmentVariable("BABALLONIA_DCS_CALIBRATION_FILE");
-+        return stream || file != null ? new DcsCalibration(file, stream) : null;
++        string? trigger = Environment.GetEnvironmentVariable("BABALLONIA_DCS_RECENTER");
++        if (trigger != null && (stream || file != null))
++            throw new InvalidDataException("Do not combine live recenter with capture or profiles.");
++        return stream || file != null || trigger != null ? new DcsCalibration(file, stream, trigger) : null;
 +    }
 +
-+    private DcsCalibration(string? file, bool stream)
++    private DcsCalibration(string? file, bool stream, string? trigger)
 +    {
 +        Training = stream && file == null &&
 +            Environment.GetEnvironmentVariable("DCS_GAZE_TRAINING") == "1";
++        _width = !Training ? 6 : Environment.GetEnvironmentVariable("DCS_GAZE_RESEAT") is "1" or "2" or "3" ? 222 : 218;
++        if (trigger != null) _recenter = new DcsRecenter(trigger);
 +        if (file != null) _eyes = Load(file);
 +        if (stream)
 +        {
@@ -132,7 +139,7 @@
 +    public bool Process(float[] raw)
 +    {
 +        // The temporary training graph appends two 106-float feature vectors.
-+        if (raw.Length != (Training ? 218 : 6)) return false;
++        if (raw.Length != _width) return false;
 +        for (int i = 0; i < raw.Length; i++)
 +            if (!float.IsFinite(raw[i]) || (i < 6 && (raw[i] < -0.25f || raw[i] > 1.25f)))
 +                return false;
@@ -146,6 +153,7 @@
 +            try { _stream.SendTo(packet, SocketFlags.None, Destination); }
 +            catch (SocketException) { }
 +        }
++        _recenter?.Process(raw);
 +        if (_eyes != null)
 +        {
 +            for (int i = 0; i < 2; i++)
@@ -160,5 +168,138 @@
 +        return true;
 +    }
 +
-+    public void Dispose() => _stream?.Dispose();
++    public void Dispose()
++    {
++        _stream?.Dispose();
++        _recenter?.Dispose();
++    }
++}
+--- /dev/null
++++ b/src/Baballonia/Services/Inference/DcsRecenter.cs
+@@ -0,0 +1,126 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using System.Net;
++using System.Net.Sockets;
++
++namespace Baballonia.Services.Inference;
++
++// One explicitly requested fixation. Keep offsets in memory only. The trigger
++// lives inside a private session directory and never carries eye data.
++internal sealed class DcsRecenter : IDisposable
++{
++    private readonly Socket? _socket;
++    private EndPoint? _client;
++    private readonly List<float[]> _samples = new(160);
++    private readonly float[] _offset = new float[6];
++    private long _start, _last;
++    private int _frames;
++    private bool _collecting;
++    private static readonly int[] Axis = [0, 1, 3, 4];
++
++    internal DcsRecenter(string? path = null)
++    {
++        if (path == null) return;
++        _socket = new Socket(AddressFamily.Unix, SocketType.Dgram, ProtocolType.Unspecified);
++        _socket.Bind(new UnixDomainSocketEndPoint(path));
++        _socket.Blocking = false;
++    }
++
++    internal void Begin(long ms)
++    {
++        _start = _last = ms;
++        _collecting = true;
++        _frames = 0;
++        _samples.Clear();
++    }
++
++    private bool Fit()
++    {
++        int n = _samples.Count;
++        if (n < 15 || n * 5 < _frames * 3) return false;
++        var next = new float[6];
++        foreach (int axis in Axis)
++        {
++            var sorted = _samples.Select(frame => frame[axis]).Order().ToArray();
++            next[axis] = 0.5f - (sorted[(n - 1) / 2] + sorted[n / 2]) / 2;
++            if (Math.Abs(next[axis]) * 90 > 8) return false;
++        }
++        for (int i = 0; i <= 3; i += 3)
++        {
++            int outliers = 0;
++            foreach (var sample in _samples)
++            {
++                double x = (sample[i] + next[i] - 0.5) * 90;
++                double y = (sample[i + 1] + next[i + 1] - 0.5) * 90;
++                if (x*x + y*y > 9) outliers++;
++            }
++            if (10 * outliers > n) return false;
++        }
++        next.CopyTo(_offset, 0);
++        return true;
++    }
++
++    internal bool? Update(float[] raw, long ms)
++    {
++        bool? accepted = null;
++        if (_collecting)
++        {
++            if (ms - _last > 200 || ms < _last) accepted = false;
++            else if (ms - _start >= 2000) accepted = Fit();
++            else
++            {
++                _frames++;
++                if (raw[2] <= 0.35f && raw[5] <= 0.35f && _samples.Count < 512)
++                    _samples.Add((float[])raw.Clone());
++            }
++            _last = ms;
++            if (accepted.HasValue)
++            {
++                _collecting = false;
++                _samples.Clear();
++            }
++        }
++        foreach (int axis in Axis)
++            raw[axis] = Math.Clamp(raw[axis] + _offset[axis], 0f, 1f);
++        return accepted;
++    }
++
++    private void Reply(EndPoint client, ReadOnlySpan<byte> response)
++    {
++        try { _socket!.SendTo(response, SocketFlags.None, client); }
++        catch (SocketException) { } // The requesting tool may have exited.
++    }
++
++    public void Process(float[] raw)
++    {
++        long ms = Environment.TickCount64;
++        if (_socket != null && _socket.Poll(0, SelectMode.SelectRead))
++        {
++            Span<byte> request = stackalloc byte[16];
++            EndPoint peer = new UnixDomainSocketEndPoint("unused");
++            try
++            {
++                int n = _socket.ReceiveFrom(request, SocketFlags.None, ref peer);
++                if (request[..n].SequenceEqual("center"u8))
++                {
++                    if (_collecting) Reply(peer, "busy"u8);
++                    else
++                    {
++                        _client = peer;
++                        Begin(ms);
++                    }
++                }
++            }
++            catch (SocketException) { }
++        }
++        bool? result = Update(raw, ms);
++        if (result.HasValue && _client != null)
++        {
++            Reply(_client, result.Value ? "applied"u8 : "rejected"u8);
++            _client = null;
++        }
++    }
++
++    public void Dispose() => _socket?.Dispose();
 +}
