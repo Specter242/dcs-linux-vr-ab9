@@ -88,6 +88,17 @@ class Refit(unittest.TestCase):
                 self.assertEqual((run / "gaze-candidate.onnx").exists(), expected)
                 self.assertEqual(g.sha(frozen), checksum)
 
+    def test_rejects_mid_pass_drift_even_when_the_last_center_recovers(self):
+        def grid(shift):
+            return [np.tile(x, (16, 1)) for x in self.example.simulate(shift)]
+        a, b = grid([0., 0.]), grid([0., 6.])
+        penalty = np.zeros((2, 107, 107))
+        # A stable change between placements is allowed.
+        reseat.fit_stable(self.example.base, self.example.targets, [a, b], penalty)
+        b[25] = grid([0., 1.])[25]
+        with self.assertRaisesRegex(ValueError, "Recording 2 exceeds"):
+            reseat.fit_stable(self.example.base, self.example.targets, [a, b], penalty)
+
 
 if __name__ == "__main__":
     unittest.main()
