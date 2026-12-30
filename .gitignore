@@ -64,6 +64,8 @@
 !/gaze-calibration/stability.py
 !/gaze-calibration/test_stability.py
 !/gaze-calibration/test_reseat.py
+!/gaze-calibration/quick.py
+!/gaze-calibration/test_quick.py
 !/gaze-calibration/test_training.py
 !/gaze-calibration/src/xr.rs
 !/gaze-calibration/run-calibration
