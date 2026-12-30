@@ -53,6 +53,10 @@
 !/gaze-calibration/src/training.rs
 !/gaze-calibration/legacy_data.py
 !/gaze-calibration/train_gaze.py
+!/gaze-calibration/reseat.py
+!/gaze-calibration/stability.py
+!/gaze-calibration/test_stability.py
+!/gaze-calibration/test_reseat.py
 !/gaze-calibration/test_training.py
 !/gaze-calibration/src/xr.rs
 !/gaze-calibration/run-calibration

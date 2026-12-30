@@ -48,6 +48,50 @@ The optional `legacy` command uses a chronological split of an old
 model may already have used the entire recording. Its output is for
 offline checks only.
 
+## Checking a different headset fit
+
+To train for ordinary changes in how the headset sits, use two or more prior
+personalization passes with the same camera and source model. When collecting
+separate sessions, remove the headset between sessions and put it back on
+normally. Avoid deliberately pushing the headset out of position. Reserve
+another independent session for the final check.
+
+The offline trainer gives each training location equal weight and penalizes
+changes across recordings, within a fixation and on returns to center. It also
+replays the local historical recording with the model inputs shifted by two
+and four pixels along either axis. Each shift applies to both eyes and all
+four time steps. This simulates movement in the camera crop. There is no
+known conversion from these pixels to physical headset movement.
+
+The first 75% of historical windows supply the shift penalty. The last 25%
+after a three-window gap supply the paired sensitivity check. Each subset
+uses disjoint temporal inputs. The ten off-center check locations per recorded
+pass stay out of fitting. The two center returns contribute to training in
+this mode, so the replay metrics are for development only.
+
+Set `history` to a prior two-pass session directory, or supply several paths
+after `--history`. Run from the repository root on Specdesk after installing
+the trainer below. The archive and frozen weights remain private.
+
+```sh
+dest="$HOME/.local/share/dcs-linux/eye-tracking/calibration"
+model="$(jq -r .EyeHome_EyeModel ~/.config/ProjectBabble/ApplicationData/LocalSettings.json)"
+out="$(mktemp -d "$HOME/.local/state/dcs-linux/calibration/refit-XXXXXXXX")"
+offload run --light --label 'DCS: train across headset placements' -- \
+  env OPENBLAS_NUM_THREADS=1 "$dest/fit-env/bin/python" "$dest/reseat.py" \
+  "$model" "$out" --history "$history" --capture "$HOME/.config/ProjectBabble/ModelData/gaze.bin"
+dcs-gaze-session --check --verify-fit "$out/frozen.json"
+```
+
+After putting the headset back on, run
+`dcs-gaze-session --camera fast --verify-fit "$out/frozen.json"`.
+Allow about 90 seconds. Follow the same 37 targets and eight prompts as
+in personalization. This runs the original model and scores the frozen gaze
+weights on its features. All 37 targets count toward validation. No alignment
+or retraining uses this pass. Only a passing check writes a candidate ONNX
+model. No model or wink profile activates automatically. Wink checks still
+run separately and the frozen gaze weights do not change eyelid scores.
+
 ## Original geometric check
 
 Run `dcs-gaze-session --camera fast --passes 2` on Specdesk with the Beyond seated normally, both
@@ -208,8 +252,8 @@ launcher already queues itself.
 dest="$HOME/.local/share/dcs-linux/eye-tracking/calibration"
 uv venv --python 3.12 "$dest/fit-env"
 uv pip install --python "$dest/fit-env/bin/python" numpy==2.6.0 onnx==1.24.0 onnxruntime==1.32.0 pillow==13.0.0
-install -m644 gaze-calibration/{legacy_data,train_gaze}.py "$dest/"
+install -m644 gaze-calibration/{legacy_data,train_gaze,stability,reseat}.py "$dest/"
 dcs-gaze-session --check --personalize
 export DCS_TEST_MODEL="$(jq -r .EyeHome_EyeModel ~/.config/ProjectBabble/ApplicationData/LocalSettings.json)"
-(cd gaze-calibration && "$dest/fit-env/bin/python" -m unittest test_training)
+(cd gaze-calibration && "$dest/fit-env/bin/python" -m unittest test_training test_reseat test_stability)
 ```
