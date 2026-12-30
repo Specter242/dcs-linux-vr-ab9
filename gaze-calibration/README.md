@@ -36,7 +36,8 @@ thresholds, subject to validation on the physical headset.
 * Reject implausible transforms, including axis reversal or missing movement.
 
 The printout gives the private run directory under
-`~/.local/state/dcs-linux/calibration`. A complete run saves `result/report.json`.
+`~/.local/state/dcs-linux/calibration`. The calibrator saves `result/report.json`
+on completion and on handled session errors.
 No eye images or raw packet history are saved. Treat the report and profile
 as personal data. In the report, channel order follows the model. A physical
 left/right assignment needs a separate wink check.
@@ -45,6 +46,11 @@ left/right assignment needs a separate wink check.
   horizontal/vertical pairs. Positive angles point right and up.
 * `center_span_deg` measures the largest separation between those visits.
   `fixation_p90_radius_deg` measures within-target scatter per channel.
+* `failed_attempts` lists unstable or incomplete targets. Packet and
+  suspected eye-closure counts include the settling time. Usable frames and
+  scatter exclude it. A null radius means too few usable readings to assess
+  stability. If three attempts fail on one target, the report gives the
+  reason and the number of targets completed. No profile is written.
 * Rows in `raw_deg` and `corrected_deg` are channel one, channel two and their
   midpoint. Columns are median, 90th percentile and maximum residual in
   degrees. The midpoint approximates the receiver during steady fixation.

@@ -12,23 +12,35 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn decode(packet: &[u8]) -> Option<Pair> {
+#[derive(Default)]
+struct Counts {
+    packets: usize,
+    closed: [usize; 2],
+}
+
+fn decode(packet: &[u8], counts: &mut Counts) -> Option<Pair> {
+    counts.packets += 1;
     if packet.len() != 24 {
         return None;
     }
     let mut out = [[0.; 2]; 2];
-    for (eye, bytes) in out.iter_mut().zip(packet.chunks_exact(12)) {
+    let mut blink = false;
+    for (i, (eye, bytes)) in out.iter_mut().zip(packet.chunks_exact(12)).enumerate() {
         let v: [f64; 3] = std::array::from_fn(|i| {
             f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap()) as f64
         });
         // Reject either eye blinking. Never calibrate one channel against
         // an estimate filled in by the other or against a blended direction.
-        if !v.iter().all(|n| (-0.25..=1.25).contains(n)) || v[2] > 0.35 {
+        if !v.iter().all(|n| (-0.25..=1.25).contains(n)) {
             return None;
+        }
+        if v[2] > 0.35 {
+            counts.closed[i] += 1;
+            blink = true;
         }
         *eye = [(v[1] - 0.5) * 90., (v[0] - 0.5) * 90.];
     }
-    Some(out)
+    (!blink).then_some(out)
 }
 
 #[derive(Default)]
@@ -40,6 +52,8 @@ struct Trial {
     rows: Vec<Pair>,
     scatter: Vec<Point>,
     retries: usize,
+    counts: Counts,
+    failures: Vec<serde_json::Value>,
 }
 
 impl Trial {
@@ -47,6 +61,7 @@ impl Trial {
         self.start = None;
         self.first_sample = None;
         self.samples.clear();
+        self.counts = Counts::default();
     }
 
     fn frame(&mut self, now: Instant, ready: bool, batch: &[Pair]) -> Result<Option<Point>> {
@@ -85,6 +100,13 @@ impl Trial {
                     TRAIN.len() + CHECK.len()
                 );
             } else if ms >= settle + 1400 {
+                self.failures.push(serde_json::json!({
+                    "target":self.rows.len()+1,
+                    "packets_including_settle":self.counts.packets,
+                    "closure_flags_including_settle":self.counts.closed,
+                    "usable_frames":self.samples.len(),
+                    "p90_radius_deg":fit::summarize(&self.samples).map(|(_,r)|r)
+                }));
                 self.retries += 1;
                 ensure!(
                     self.retries < 3,
@@ -127,12 +149,12 @@ fn main() -> Result<()> {
     let mut trial = Trial::default();
     let mut batch = Vec::new();
     let mut packet = [0u8; 25];
-    xr::run(|ready| {
+    let session = xr::run(|ready| {
         batch.clear();
         for _ in 0..256 {
             match rx.recv(&mut packet) {
                 Ok(n) => {
-                    if let Some(pair) = decode(&packet[..n]) {
+                    if let Some(pair) = decode(&packet[..n], &mut trial.counts) {
                         batch.push(pair)
                     }
                 }
@@ -143,8 +165,27 @@ fn main() -> Result<()> {
         Ok(trial
             .frame(Instant::now(), ready, &batch)?
             .map(|[x, y]| (x as f32, y as f32)))
-    })?;
-    let (mut report, profile) = fit::evaluate(&trial.rows)?;
+    });
+    finish(dir, &trial, session)
+}
+
+fn finish(dir: &Path, trial: &Trial, session: Result<()>) -> Result<()> {
+    let result = session.and_then(|_| fit::evaluate(&trial.rows));
+    let (mut report, profile) = match result {
+        Ok(pair) => pair,
+        Err(error) => {
+            save(
+                &dir.join("report.json"),
+                &serde_json::json!({
+                    "accepted":false, "reason":error.to_string(),
+                    "completed_targets":trial.rows.len(), "failed_attempts":trial.failures,
+                    "fixation_p90_radius_deg":trial.scatter,
+                }),
+            )?;
+            return Err(error);
+        }
+    };
+    report["failed_attempts"] = serde_json::json!(trial.failures);
     report["fixation_p90_radius_deg"] = serde_json::json!(trial.scatter);
     save(&dir.join("report.json"), &report)?;
     if let Some(profile) = profile {
@@ -164,13 +205,47 @@ mod tests {
         let mut buf = [0.25f32, 0.5, 0., 0.75, 0.25, 0.1]
             .map(f32::to_le_bytes)
             .concat();
-        let p = decode(&buf).unwrap();
+        let mut counts = Counts::default();
+        let p = decode(&buf, &mut counts).unwrap();
         assert_eq!(p, [[0., -22.5], [-22.5, 22.5]]);
-        assert!(decode(&buf[..20]).is_none());
+        assert!(decode(&buf[..20], &mut counts).is_none());
         for invalid in [0.7f32, f32::NAN] {
             buf[20..].copy_from_slice(&invalid.to_le_bytes());
-            assert!(decode(&buf).is_none());
+            assert!(decode(&buf, &mut counts).is_none());
         }
+        assert_eq!(counts.closed, [0, 1]);
+    }
+    #[test]
+    fn unstable_channel_produces_only_diagnostics() {
+        let t = Instant::now();
+        let mut trial = Trial::default();
+        let failure = (0..2000)
+            .find_map(|n| {
+                let noisy = if n % 2 == 0 { -6. } else { 6. };
+                trial
+                    .frame(
+                        t + Duration::from_millis(n * 16),
+                        true,
+                        &[[fit::CENTER, [noisy, 0.]]],
+                    )
+                    .err()
+            })
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("gaze-report-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(finish(&dir, &trial, Err(failure)).is_err());
+        let file = dir.join("report.json");
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(!dir.join("candidate.json").exists());
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(report["accepted"], false);
+        let attempts = report["failed_attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 3);
+        assert!(attempts.iter().all(
+            |a| a["p90_radius_deg"][0] == 0.0 && a["p90_radius_deg"][1].as_f64().unwrap() > 3.0
+        ));
     }
     #[test]
     fn synthetic_session() {

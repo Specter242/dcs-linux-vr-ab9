@@ -45,6 +45,11 @@ fn percentile(mut v: Vec<f64>, p: f64) -> f64 {
 }
 
 pub fn fixation(samples: &[Pair]) -> Option<(Pair, Point)> {
+    summarize(samples).filter(|(_, spreads)| spreads.iter().all(|s| *s <= 3.0))
+}
+
+// Keep both radii for the failure report, even when one exceeds the gate.
+pub fn summarize(samples: &[Pair]) -> Option<(Pair, Point)> {
     if samples.len() < 15 {
         return None;
     }
@@ -59,7 +64,7 @@ pub fn fixation(samples: &[Pair]) -> Option<(Pair, Point)> {
             0.9,
         );
         scatter[eye] = spread;
-        if !spread.is_finite() || spread > 3.0 {
+        if !spread.is_finite() {
             return None;
         }
     }
