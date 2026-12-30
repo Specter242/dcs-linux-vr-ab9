@@ -1,0 +1,89 @@
+# Beyond 2e fixation check
+
+Run `dcs-gaze-session` on Specdesk with the Beyond seated normally, both
+Lighthouse stations green and DCS and SteamVR closed. Keep your head steady,
+look at the small white center of the ring with both eyes and follow it as
+it moves. Blink normally. The test advances automatically and usually takes
+about 32 seconds after tracking starts. It may hold a target longer if the
+readings are unstable. No controller or Fly button is involved.
+
+The launcher uses the GPU queue, Monado and the fast camera build. A private
+network namespace keeps the camera and unfiltered gaze stream local to the
+test. Baballonia runs under Xvfb with a temporary settings copy and a
+temporary bind mount of the patched assembly. The OpenXR runtime selection
+applies to the process. The test leaves normal launches, the personal ONNX
+model and the simulator installation unchanged.
+
+## What the check measures
+
+The Rust application displays a head-relative OpenXR target two meters away.
+The nine fitting locations span ±16° horizontally and ±11° vertically. Each
+eye gets an independent correction for offset, gain and tilt. Both maps
+target the direction from the center of the headset to the same visible
+point. This estimates a shared foveation direction at one distance. It
+doesn't model changes in convergence at other distances.
+
+The application samples after a settling period and rejects blinks,
+nonfinite packets, insufficient coverage and unstable fixations. Each target
+contributes one median reading. Eight new locations and two returns to
+center check the maps without refitting. These are conservative experimental
+thresholds, subject to validation on the physical headset.
+
+* Reject more than 2° of center movement on either channel.
+* Reject corrected 90th-percentile error over 3° or any error over 5°.
+* Allow at most 0.15° regression in median or 90th-percentile error on either
+  eye or the combined estimate. Require at least 0.25° lower combined median.
+* Reject implausible transforms, including axis reversal or missing movement.
+
+The printout gives the private run directory under
+`~/.local/state/dcs-linux/calibration`. A complete run saves `result/report.json`.
+No eye images or raw packet history are saved. Treat the report and profile
+as personal data. In the report, channel order follows the model. A physical
+left/right assignment needs a separate wink check.
+
+* `center_offsets_deg` contains the three center visits, each with two
+  horizontal/vertical pairs. Positive angles point right and up.
+* `center_span_deg` measures the largest separation between those visits.
+  `fixation_p90_radius_deg` measures within-target scatter per channel.
+* Rows in `raw_deg` and `corrected_deg` are channel one, channel two and their
+  midpoint. Columns are median, 90th percentile and maximum residual in
+  degrees. The midpoint approximates the receiver during steady fixation.
+  This test does not measure eye-to-photon latency or long-term drift.
+
+Only a passing run writes `result/candidate.json`. No profile activates
+automatically. Use a separate patched Baballonia process with
+`BABALLONIA_DCS_CALIBRATION_FILE` set to the absolute candidate path for
+a comparison. Leave the variable unset to roll back. The adapter validates
+the file and transforms the two gaze estimates before filtering and wink
+handling. Invalid profiles stop that test process. Leave
+`BABALLONIA_DCS_CALIBRATION_STREAM` unset outside calibration.
+
+## Build
+
+Use a copy of the [September tracker source](../VR_PERFORMANCE.md#closed-eye-handling-and-panel-clarity)
+with its DCS changes and initialized HyperText.Avalonia submodule. Starting
+from the repository root, apply both patches in this order. The checks use
+.NET 10 and the adapter test needs a free loopback UDP port 19021.
+
+```sh
+git -C "$BABALLONIA" apply "$PWD/baballonia-wink.patch"
+git -C "$BABALLONIA" apply "$PWD/baballonia-calibration.patch"
+./test_wink_guard.sh "$BABALLONIA"
+./test_calibration_adapter.sh "$BABALLONIA"
+dotnet build "$BABALLONIA/src/Baballonia/Baballonia.csproj" -c Release
+cargo test --manifest-path gaze-calibration/Cargo.toml --locked
+cargo build --manifest-path gaze-calibration/Cargo.toml --release --locked
+```
+
+The launcher assumes the September desktop runtime under
+`~/.local/share/dcs-linux/eye-tracking/baballonia-20260929`, the
+[fast camera binary](../VR_PERFORMANCE.md#beyond-2e-camera-delivery), Python 3,
+Bubblewrap, Xvfb, OpenXR, Vulkan and the existing native headset readiness tool.
+
+```sh
+install -Dm644 "$BABALLONIA/src/Baballonia/bin/Release/net10.0/Baballonia.dll" \
+  "$HOME/.local/share/dcs-linux/eye-tracking/calibration/Baballonia.dll"
+install -Dm755 gaze-calibration/target/release/dcs-gaze-calibrate "$HOME/.local/bin/dcs-gaze-calibrate"
+install -Dm755 gaze-calibration/run-calibration "$HOME/.local/bin/dcs-gaze-session"
+dcs-gaze-session --check
+```

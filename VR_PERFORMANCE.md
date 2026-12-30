@@ -126,6 +126,9 @@ for either version and stop the camera service before switching.
 
 ## Closed-eye handling and panel clarity
 
+For persistent drift with both eyes open, use the [standalone fixation check](gaze-calibration/README.md)
+before testing any correction in DCS.
+
 The installed OpenXR OSC receiver averages the two gaze vectors. It ignores
 the separate eyelid message. Baballonia already weights vertical position by
 eye openness, but its horizontal blend can retain part of a closed eye's

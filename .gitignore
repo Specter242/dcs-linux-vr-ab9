@@ -40,3 +40,14 @@
 !test_runtime.py
 !dcs-vr-record
 !VR_PERFORMANCE.md
+!baballonia-calibration.patch
+!test_calibration_adapter.sh
+!/gaze-calibration/
+!/gaze-calibration/Cargo.lock
+!/gaze-calibration/Cargo.toml
+!/gaze-calibration/src/
+!/gaze-calibration/src/main.rs
+!/gaze-calibration/src/fit.rs
+!/gaze-calibration/src/xr.rs
+!/gaze-calibration/run-calibration
+!/gaze-calibration/README.md

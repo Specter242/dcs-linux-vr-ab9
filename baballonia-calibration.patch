@@ -1,0 +1,139 @@
+--- a/src/Baballonia/Services/Inference/EyeProcessingPipeline.cs
++++ b/src/Baballonia/Services/Inference/EyeProcessingPipeline.cs
+@@ -14,6 +14,7 @@
+
+     public bool StabilizeEyes { get; set; } = true;
+
++    private readonly DcsCalibration? _calibration = DcsCalibration.FromEnvironment();
+     private readonly WinkGuard? _winkGuard =
+         Environment.GetEnvironmentVariable("BABALLONIA_DCS_WINK_GUARD") == "1" ? new WinkGuard() : null;
+
+@@ -101,6 +102,13 @@
+             return StopAt("null-inference-result");
+         }
+
++        if (_calibration != null && !_calibration.Process(inferenceResult))
++        {
++            frame.Dispose();
++            collected.Dispose();
++            return StopAt("invalid-calibration-sample");
++        }
++
+         if (_winkGuard != null && !_winkGuard.Prepare(inferenceResult))
+         {
+             frame.Dispose();
+@@ -182,6 +190,7 @@
+
+     public void Dispose()
+     {
++        TryDisposeObject(_calibration);
+         TryDisposeObject(VideoSource);
+         TryDisposeObject(ImageTransformer);
+         TryDisposeObject(ImageConverter);
+--- /dev/null
++++ b/src/Baballonia/Services/Inference/DcsCalibration.cs
+@@ -0,0 +1,104 @@
++using System;
++using System.Buffers.Binary;
++using System.IO;
++using System.Net;
++using System.Net.Sockets;
++using System.Text.Json;
++using System.Text.Json.Serialization;
++
++namespace Baballonia.Services.Inference;
++
++// Model slots are (vertical, horizontal, closure), repeated once per eye.
++// Keep their original order through calibration, before wink handling and smoothing.
++internal sealed class DcsCalibration : IDisposable
++{
++    private sealed record Eye(double[] X, double[] Y);
++    private sealed record Profile(int Version, Eye[] Eyes);
++    private readonly Eye[]? _eyes;
++    private readonly Socket? _stream;
++    private static readonly IPEndPoint Destination = new(IPAddress.Loopback, 19021);
++
++    public static DcsCalibration? FromEnvironment()
++    {
++        bool stream = Environment.GetEnvironmentVariable("BABALLONIA_DCS_CALIBRATION_STREAM") == "1";
++        string? file = Environment.GetEnvironmentVariable("BABALLONIA_DCS_CALIBRATION_FILE");
++        return stream || file != null ? new DcsCalibration(file, stream) : null;
++    }
++
++    private DcsCalibration(string? file, bool stream)
++    {
++        if (file != null) _eyes = Load(file);
++        if (stream)
++        {
++            _stream = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
++            {
++                Blocking = false
++            };
++            _stream.Bind(new IPEndPoint(IPAddress.Loopback, 0));
++        }
++    }
++
++    private static Eye[] Load(string file)
++    {
++        try
++        {
++            using var input = File.OpenRead(file);
++            if (input.Length > 16384) throw new JsonException();
++            var profile = JsonSerializer.Deserialize<Profile>(input, new JsonSerializerOptions
++            {
++                PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
++                UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
++                AllowDuplicateProperties = false,
++                RespectNullableAnnotations = true,
++                RespectRequiredConstructorParameters = true
++            });
++            if (profile is not { Version: 1, Eyes.Length: 2 }) throw new JsonException();
++            foreach (var eye in profile.Eyes)
++                if (eye == null || !Valid(eye.X, 1) || !Valid(eye.Y, 2))
++                    throw new JsonException();
++            return profile.Eyes;
++        }
++        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException or ArgumentException)
++        {
++            throw new InvalidDataException("Cannot use BABALLONIA_DCS_CALIBRATION_FILE. Check the path, version 1 schema and coefficient limits.");
++        }
++    }
++
++    private static bool Valid(double[] row, int primary) =>
++        row is { Length: 3 } && Math.Abs(row[0]) <= 8 &&
++        row[primary] is >= 0.65 and <= 1.35 && Math.Abs(row[3 - primary]) <= 0.3;
++
++    private static float Apply(double[] row, double x, double y) =>
++        (float)Math.Clamp(0.5 + (row[0] + row[1] * x + row[2] * y) / 90, 0, 1);
++
++    public bool Process(float[] raw)
++    {
++        if (raw.Length != 6) return false;
++        foreach (float value in raw)
++            if (!float.IsFinite(value) || value < -0.25f || value > 1.25f) return false;
++
++        if (_stream != null)
++        {
++            Span<byte> packet = stackalloc byte[24];
++            for (int i = 0; i < raw.Length; i++)
++                BinaryPrimitives.WriteSingleLittleEndian(packet[(i * 4)..], raw[i]);
++            // Calibration is best-effort. Never stall inference for a slow or absent listener.
++            try { _stream.SendTo(packet, SocketFlags.None, Destination); }
++            catch (SocketException) { }
++        }
++        if (_eyes != null)
++        {
++            for (int i = 0; i < 2; i++)
++            {
++                int slot = 3 * i;
++                double x = (raw[slot + 1] - 0.5) * 90;
++                double y = (raw[slot] - 0.5) * 90;
++                raw[slot + 1] = Apply(_eyes[i].X, x, y);
++                raw[slot] = Apply(_eyes[i].Y, x, y);
++            }
++        }
++        return true;
++    }
++
++    public void Dispose() => _stream?.Dispose();
++}

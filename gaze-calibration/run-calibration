@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Run a standalone, temporary calibration on the Specdesk Beyond."""
+import argparse
+import contextlib
+import ctypes
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve()
+HOME = Path.home()
+RUNTIME = Path(os.environ["XDG_RUNTIME_DIR"])
+ROOT = HOME / ".local/share/dcs-linux/eye-tracking"
+TRACKER = ROOT / "baballonia-20260929"
+CAMERA = ROOT / "bin/go-bsb-cams-dcs"
+DLL = ROOT / "calibration/Baballonia.dll"
+PROGRAM = HOME / ".local/bin/dcs-gaze-calibrate"
+CONFIG = HOME / ".config/ProjectBabble/ApplicationData"
+MONADO = Path("/usr/share/openxr/1/openxr_monado.json")
+STATE = HOME / ".local/state/dcs-linux/calibration"
+
+
+def check():
+    for path in [MONADO, CAMERA, DLL, PROGRAM, TRACKER / "Baballonia.Desktop",
+                 TRACKER / "Baballonia.dll", CONFIG / "LocalSettings.json"]:
+        if not path.is_file():
+            raise SystemExit(f"Required calibration file missing: {path}")
+    for command in ["offload", "systemd-run", "monado-service", "dcs-xr-readiness",
+                    "bwrap", "xvfb-run", "Xvfb"]:
+        if not shutil.which(command):
+            raise SystemExit(f"Missing command: {command}")
+
+
+@contextlib.contextmanager
+def child(command, **kwargs):
+    proc = sp.Popen(command, start_new_session=True, **kwargs)
+    try:
+        yield proc
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=6)
+            except sp.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+
+
+def wait_for(proc, fd, ready, limit, name):
+    end = time.monotonic() + limit
+    term = os.pidfd_open(proc.pid)
+    try:
+        while not ready():
+            events = select.select([term, fd], [], [], max(0, end - time.monotonic()))[0]
+            if term in events or not events:
+                raise SystemExit(f"{name} stopped or was unavailable after {limit}s")
+    finally:
+        os.close(term)
+
+
+def wait_socket(proc):
+    lib = ctypes.CDLL(None)
+    fd = lib.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    if fd < 0 or lib.inotify_add_watch(fd, os.fsencode(RUNTIME), 256 | 128) < 0:
+        raise SystemExit("Cannot monitor the Monado runtime directory")
+
+    def ready():
+        try:
+            os.read(fd, 65536)
+        except BlockingIOError:
+            pass
+        return (RUNTIME / "monado_comp_ipc").is_socket()
+
+    try:
+        wait_for(proc, fd, ready, 30, "Monado")
+    finally:
+        os.close(fd)
+
+
+def acquire(run):
+    # This stage runs in a private network namespace. Keep all tracker writes
+    # and UI separate from the user's real settings and desktop.
+    env = dict(os.environ, BABALLONIA_DCS_CALIBRATION_STREAM="1")
+    for key in ["WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "BABALLONIA_DCS_CALIBRATION_FILE",
+                "BABALLONIA_DCS_WINK_GUARD", "BABALLONIA_GAZE_STATUS_FILE"]:
+        env.pop(key, None)
+    with child([CAMERA, "--port", "8080"], stdout=sp.PIPE, stderr=sp.STDOUT) as cam:
+        os.set_blocking(cam.stdout.fileno(), False)
+        banner = bytearray()
+
+        def started():
+            banner.extend(cam.stdout.read(8192) or b"")
+            return b"localhost:8080/stream" in banner
+
+        wait_for(cam, cam.stdout, started, 15, "Beyond camera")
+        with child(["xvfb-run", "-a", "./Baballonia.Desktop"], env=env, cwd=TRACKER,
+                   stdout=sp.DEVNULL, stderr=sp.DEVNULL) as tracker:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind(("127.0.0.1", 19021))
+                probe.setblocking(False)
+
+                def received():
+                    try:
+                        return len(probe.recv(25)) == 24
+                    except BlockingIOError:
+                        return False
+
+                wait_for(tracker, probe, received, 35, "Raw gaze stream")
+            sp.run([PROGRAM, run / "result"], timeout=260, check=True)
+
+
+def session():
+    if os.environ.get("OFFLOAD_HOST") != "local" or socket.gethostname().lower() != "specdesk":
+        raise SystemExit("Requires a local Specdesk GPU grant")
+    if (RUNTIME / "monado_comp_ipc").exists() or sp.run([
+        "pgrep", "-x", "monado-service|vrserver|go-bsb-cams|go-bsb-cams-dcs|DCS.exe"
+    ], stdout=sp.DEVNULL).returncode != 1:
+        raise SystemExit("An existing VR session or camera is in use")
+    STATE.mkdir(parents=True, exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=STATE))
+    print(f"Calibration run: {run}", flush=True)
+    os.environ["XR_RUNTIME_JSON"] = str(MONADO)
+    env = dict(os.environ, XRT_NO_STDIN="1", STEAMVR_LH_ENABLE="true", LH_DRIVER="steamvr",
+               LH_DISCOVER_WAIT_MS="5000", XRT_COMPOSITOR_SCALE_PERCENTAGE="100",
+               XRT_DEBUG_GUI="0", XRT_CURATED_GUI="0")
+    with (run / "monado.log").open("wb") as log, child(
+        ["monado-service"], env=env, stdout=log, stderr=log
+    ) as monado:
+        wait_socket(monado)
+        sp.run(["dcs-xr-readiness", "--wait", "90"], check=True, timeout=110)
+        with tempfile.TemporaryDirectory(dir=RUNTIME) as temp:
+            shutil.copyfile(CONFIG / "LocalSettings.json", Path(temp) / "LocalSettings.json")
+            cmd = ["bwrap", "--die-with-parent", "--unshare-net", "--bind", "/", "/",
+                   "--dev-bind", "/dev", "/dev", "--tmpfs", "/tmp",
+                   "--bind", temp, CONFIG, "--ro-bind", DLL, TRACKER / "Baballonia.dll",
+                   "--", sys.executable, HERE, "--acquire", run]
+            with child(cmd) as box:
+                if box.wait(timeout=330):
+                    raise SystemExit("Calibration incomplete. Active settings are unchanged.")
+
+
+def main():
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--check", action="store_true", help="check files without starting VR")
+    group.add_argument("--granted", action="store_true", help=argparse.SUPPRESS)
+    group.add_argument("--acquire", type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    check()
+    if args.check:
+        print("Calibration prerequisites found.")
+    elif args.acquire:
+        if os.environ.get("OFFLOAD_HOST") != "local":
+            raise SystemExit("No active local grant")
+        acquire(args.acquire)
+    elif args.granted:
+        session()
+    else:
+        os.execlp("offload", "offload", "run", "--needs", "gpu", "--host", "specdesk",
+                  "--host-reason", "Physical Beyond 2e, eye cameras and Lighthouse",
+                  "--label", "DCS: standalone gaze calibration", "--",
+                  "systemd-run", "--user", "--scope", "--quiet", "--",
+                  sys.executable, str(HERE), "--granted")
+
+
+if __name__ == "__main__":
+    main()
