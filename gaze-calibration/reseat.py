@@ -10,14 +10,14 @@ import numpy as np
 import train_gaze as g
 
 
-def read_session(path, model, base):
+def read_session(path, model, base, *, diagnostic_gaps=False):
     meta = json.loads((path / "session.json").read_text())
     g.require(meta["model_verified"] and meta["personalize"] and not meta["diagnostic_only"]
               and meta["source_sha256"] == g.sha(model) and meta["passes"] in (1, 2),
               "Expected a verified personalization session using the current source model")
     blocks = []
     for name in ("result", "result-2")[:meta["passes"]]:
-        targets, grid = g.read_pass(path / name, base)
+        targets, grid = g.read_pass(path / name, base, diagnostic_gaps=diagnostic_gaps)
         blocks.append((targets, grid, g.sha(path / name / "training.json")))
     return meta["camera_sha256"], blocks
 
@@ -117,7 +117,7 @@ def load_frozen(path, model, camera):
 
 def validate(model, run, frozen):
     base, _ = g.load(model)
-    camera, data = read_session(run, model, base)
+    camera, data = read_session(run, model, base, diagnostic_gaps=True)
     obj, weights = load_frozen(frozen, model, camera)
     checks = []
     seen = set(obj["training_sha256"])

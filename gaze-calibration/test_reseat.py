@@ -64,6 +64,22 @@ class Refit(unittest.TestCase):
                 reseat.validate(model, a, frozen)
             with self.assertRaises(ValueError):
                 reseat.load_frozen(frozen, model, "different camera")
+            # Even a near-perfect fit cannot pass with a missing target.
+            for idx in (24, 25):
+                gap = self.capture(root / f"gap-{idx}", [2., -3.])
+                path = gap / "result/training.json"
+                capture = json.loads(path.read_text())
+                for row in capture["grid"][idx]:
+                    row[5] = 0.9
+                path.write_text(json.dumps(capture))
+                with self.assertRaises(ValueError):
+                    g.read_pass(gap / "result", self.example.base)
+                reseat.validate(model, gap, frozen)
+                result = json.loads((gap / "gaze-report.json").read_text())
+                self.assertFalse(result["accepted"])
+                self.assertFalse((gap / "gaze-candidate.onnx").exists())
+                self.assertEqual(result["checks"][0]["missing_targets"], [idx+1])
+                self.assertEqual(result["checks"][0]["evaluated_targets"], 36 if idx == 24 else 0)
             for run, expected in [(near, True), (far, False)]:
                 reseat.validate(model, run, frozen)
                 result = json.loads((run / "gaze-report.json").read_text())

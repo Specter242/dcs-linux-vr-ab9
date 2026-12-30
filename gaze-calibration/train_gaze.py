@@ -211,7 +211,7 @@ def legacy(model, capture, dest):
     print(json.dumps(report))
 
 
-def read_pass(folder, base):
+def read_pass(folder, base, *, diagnostic_gaps=False):
     capture = json.loads((folder / "training.json").read_text())
     targets = np.asarray(capture["targets_deg"], dtype=float)
     n = capture["training_targets"]
@@ -226,7 +226,12 @@ def read_pass(folder, base):
         # Keep this independent of wink training. Use identical frames to
         # evaluate original and updated heads. Never fit on the cue windows.
         opened = frames[(frames[:, [2, 5]] <= 0.35).all(axis=1)]
-        require(len(opened) >= max(15, 0.6 * len(frames)), "Insufficient open-eye coverage")
+        if len(opened) < max(15, 0.6 * len(frames)):
+            require(diagnostic_gaps, "Insufficient open-eye coverage")
+            # Keep this target's place so refit validation can report exactly
+            # what was missed. Never use these data to fit or approve a model.
+            grid.append(None)
+            continue
         np.testing.assert_allclose(angles(opened, [coefficients(base)] * 2),
                                    raw_angles(opened), atol=0.001)
         grid.append(opened)
@@ -234,6 +239,17 @@ def read_pass(folder, base):
 
 
 def evaluate(targets, grid, weights, start):
+    missing = [i+1 for i, block in enumerate(grid) if block is None]
+    reasons = ["insufficient open-eye coverage"] if missing else []
+    if missing:
+        require(start == 0, "Incomplete grid outside refit validation")
+        if any(i in missing for i in (1, 26, 37)):
+            return dict(accepted=False, reasons=reasons, evaluated_targets=0,
+                        missing_targets=missing)
+        targets = targets[[block is not None for block in grid]]
+        grid = [block for block in grid if block is not None]
+    center_indices = np.flatnonzero((targets == 0).all(axis=1))
+    require(len(center_indices) == 3, "Expected three center readings")
     lids = np.array([np.median(b[:, [2, 5]], axis=0) for b in grid[start:]])
 
     def summarize(predict):
@@ -244,13 +260,12 @@ def evaluate(targets, grid, weights, start):
             estimates.append(center)
             scatter.append(np.quantile(np.linalg.norm(pred-center, axis=2), 0.90,
                                        axis=0, method="inverted_cdf"))
-        centers = np.asarray(estimates)[[0, 25, -1]]
+        centers = np.asarray(estimates)[center_indices]
         span = np.max(np.linalg.norm(centers[:, None]-centers[None, :], axis=3), axis=(0, 1))
         return (errors(np.asarray(estimates)[start:], targets[start:], lids),
                 span, np.asarray(scatter))
     before, drift, noise = summarize(raw_angles)
     after, new_drift, new_noise = summarize(lambda f: angles(f, weights))
-    reasons = []
     if np.any(new_drift > 2):
         reasons.append("center span exceeds 2 degrees")
     if np.any(after[:, 1] > 3) or np.any(after[:, 2] > 5):
@@ -261,6 +276,7 @@ def evaluate(targets, grid, weights, start):
             np.median(new_noise, axis=0) > np.median(noise, axis=0) + 0.15):
         reasons.append("unstable fixation estimates")
     return dict(accepted=not reasons, reasons=reasons, evaluated_targets=len(grid)-start,
+                missing_targets=missing,
                 raw_deg=before.tolist(), retrained_deg=after.tolist(),
                 center_span_deg=drift.tolist(), retrained_center_span_deg=new_drift.tolist(),
                 fixation_p90_deg=new_noise.tolist())
