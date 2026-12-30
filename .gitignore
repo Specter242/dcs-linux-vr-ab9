@@ -51,6 +51,13 @@
 !/gaze-calibration/src/wink.rs
 !/gaze-calibration/src/lids.rs
 !/gaze-calibration/src/training.rs
+!/gaze-calibration/src/training/
+!/gaze-calibration/src/training/reseat.rs
+!/gaze-calibration/test_session.py
+!/gaze-calibration/dcs-gaze-recenter
+!/gaze-calibration/build-tracker
+!/dcs-panel-test
+!/test_panel.py
 !/gaze-calibration/legacy_data.py
 !/gaze-calibration/train_gaze.py
 !/gaze-calibration/reseat.py
