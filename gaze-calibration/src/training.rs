@@ -252,9 +252,12 @@ pub fn run(dir: &Path) -> Result<()> {
     );
     let rx = UdpSocket::bind("127.0.0.1:19021")?;
     rx.set_nonblocking(true)?;
+    let adaptive =
+        std::env::var_os("DCS_GAZE_ADAPTIVE").as_deref() == Some(std::ffi::OsStr::new("1"));
     if let Some(placement) = std::env::var_os("DCS_GAZE_RESEAT") {
-        return reseat::run(dir, &rx, &placement);
+        return reseat::run(dir, &rx, &placement, adaptive);
     }
+    ensure!(!adaptive, "adaptive check requires DCS_GAZE_RESEAT=3");
     let mut capture = Capture {
         skip_winks: std::env::var_os("DCS_GAZE_SKIP_WINKS").as_deref()
             == Some(std::ffi::OsStr::new("1")),

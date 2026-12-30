@@ -18,6 +18,60 @@ use std::{
 pub(super) const WIDTH: usize = VALUES + 4;
 const TRANSITION: Duration = Duration::from_millis(1500);
 const RECOVERY: Duration = Duration::from_secs(20);
+// Look away immediately after the last open cue. A tracker that keeps
+// reporting the pre-wink center must miss all four off-center targets.
+const POST: [Point; 5] = [[8., 0.], [0., -9.], [-8., 0.], [0., 8.], fit::CENTER];
+
+struct Observation {
+    ms: u64,
+    frame: Frame,
+    phase: &'static str,
+    index: usize,
+    scored: bool,
+}
+
+#[derive(Default)]
+struct Timeline {
+    origin: Option<Instant>,
+    rows: Vec<Observation>,
+    first: usize,
+}
+
+impl Timeline {
+    fn record(
+        &mut self,
+        now: Instant,
+        phase: &'static str,
+        index: usize,
+        scored: bool,
+        batch: &[Frame],
+    ) {
+        let ms = now
+            .duration_since(*self.origin.get_or_insert(now))
+            .as_millis() as u64;
+        // Use one receive timestamp per burst. Never invent an interval
+        // between two packets polled on the same OpenXR frame.
+        self.rows
+            .extend(batch.iter().cloned().map(|frame| Observation {
+                ms,
+                frame,
+                phase,
+                index,
+                scored,
+            }));
+    }
+
+    fn end_attempt(&mut self, accepted: bool) {
+        // Replay includes discarded attempts for temporal continuity but
+        // they cannot supply calibration samples or count toward accuracy.
+        if !accepted {
+            for sample in &mut self.rows[self.first..] {
+                sample.scored = false;
+            }
+        }
+        self.first = self.rows.len();
+    }
+}
 
 fn targets() -> Vec<Point> {
     let mut locations = vec![
@@ -55,6 +109,8 @@ struct Check {
     grid: Vec<Window>,
     cues: Vec<Window>,
     transitions: Vec<Window>,
+    post: Vec<Window>,
+    timeline: Option<Timeline>,
     recovery: Window,
     last: Option<Instant>,
     window: Window,
@@ -79,6 +135,9 @@ impl Check {
             None
         } else if self.cues.len() < CUES {
             Some((0., 0., CYCLE[self.cues.len() % CYCLE.len()]))
+        } else if self.timeline.is_some() && self.post.len() < POST.len() {
+            let [x, y] = POST[self.post.len()];
+            Some((x as f32, y as f32, Cue::Normal))
         } else if self.recovery.frames.is_empty() {
             Some((0., 0., Cue::Normal))
         } else {
@@ -100,6 +159,9 @@ impl Check {
             // After a cue has been displayed there is no way to replay its
             // onset or reconstruct the missing part of its recovery.
             ensure!(grid, "lost tracking during wink or recovery");
+            if let Some(timeline) = &mut self.timeline {
+                timeline.end_attempt(false);
+            }
             self.window = Window::default();
             if !ready {
                 return Ok(Some((0., 0., Cue::Normal)));
@@ -109,15 +171,39 @@ impl Check {
         let start = *self.window.start.get_or_insert(now);
         let age = now.duration_since(start);
         let wink = target.2 != Cue::Normal;
+        let post =
+            self.timeline.is_some() && self.cues.len() == CUES && self.post.len() < POST.len();
         let (settle, length) = if first {
             (Duration::from_secs(2), Duration::from_secs(2))
-        } else if grid {
+        } else if post && self.post.len() == POST.len() - 1 {
+            (Duration::from_millis(700), Duration::from_secs(2))
+        } else if grid || post {
             (Duration::from_millis(700), Duration::from_millis(900))
         } else if wink {
             (TRANSITION, TRANSITION)
         } else {
             (Duration::ZERO, RECOVERY)
         };
+        if let Some(timeline) = &mut self.timeline {
+            let (phase, index) = if grid {
+                ("grid", self.grid.len())
+            } else if wink {
+                ("cue", self.cues.len())
+            } else if post {
+                ("post", self.post.len())
+            } else {
+                ("recovery", 0)
+            };
+            // Packets drained on the frame that switches targets still
+            // belong to the previous target, outside its scored interval.
+            timeline.record(
+                now,
+                phase,
+                index,
+                (settle..settle + length).contains(&age),
+                &batch,
+            );
+        }
         let Some(elapsed) = age.checked_sub(settle) else {
             if wink {
                 self.transition.collect(age, batch, false);
@@ -131,7 +217,11 @@ impl Check {
 
         let window = std::mem::take(&mut self.window);
         if grid {
-            if window.covered(length) && (!first || stable_center(&window.frames)) {
+            let accepted = window.covered(length) && (!first || stable_center(&window.frames));
+            if let Some(timeline) = &mut self.timeline {
+                timeline.end_attempt(accepted);
+            }
+            if accepted {
                 self.grid.push(window);
                 self.attempts = 0;
                 eprintln!(
@@ -157,6 +247,13 @@ impl Check {
             );
             self.transitions.push(std::mem::take(&mut self.transition));
             self.cues.push(window);
+        } else if post {
+            ensure!(
+                window.covered(length),
+                "sparse data during post-wink target {}",
+                self.post.len() + 1
+            );
+            self.post.push(window);
         } else {
             ensure!(window.covered(length), "sparse data during wink recovery");
             self.recovery = window;
@@ -169,7 +266,9 @@ impl Check {
             self.window.start = Some(now);
             if cue != Cue::Normal {
                 eprintln!("Wink cue: {cue:?}");
-            } else if self.cues.len() == CUES {
+            } else if self.cues.len() == CUES
+                && (self.timeline.is_none() || self.post.len() == POST.len())
+            {
                 eprintln!("Keep looking at the center dot for 20 seconds");
             }
         }
@@ -193,28 +292,39 @@ impl Check {
         fn times(blocks: &[Window]) -> Vec<&Vec<u64>> {
             blocks.iter().map(|b| &b.elapsed_ms).collect()
         }
-        write_capture(
-            dir,
-            &json!({
+        let mut data = json!({
                 "placement":self.placement, "targets_deg":self.targets,
                 "grid":frames(&self.grid), "grid_ms":times(&self.grid),
                 "cues":frames(&self.cues), "cues_ms":times(&self.cues),
                 "transitions":frames(&self.transitions), "transitions_ms":times(&self.transitions),
                 "recovery":self.recovery.frames, "recovery_ms":self.recovery.elapsed_ms,
-            }),
-        )?;
+        });
+        if let Some(timeline) = &self.timeline {
+            data["post_targets_deg"] = json!(POST);
+            data["post"] = json!(frames(&self.post));
+            data["post_ms"] = json!(times(&self.post));
+            data["timeline"] = serde_json::Value::Array(timeline.rows.iter().map(|row| json!({
+                "ms":row.ms, "frame":row.frame, "phase":row.phase, "index":row.index, "scored":row.scored,
+            })).collect());
+        }
+        write_capture(dir, &data)?;
         save(&dir.join("report.json"), &report)
     }
 }
 
-pub(super) fn run(dir: &Path, rx: &UdpSocket, placement: &OsStr) -> Result<()> {
+pub(super) fn run(dir: &Path, rx: &UdpSocket, placement: &OsStr, adaptive: bool) -> Result<()> {
     let placement = match placement.to_str() {
         Some("1") => 1,
         Some("2") => 2,
         Some("3") => 3,
         _ => bail!("DCS_GAZE_RESEAT must be 1, 2 or 3"),
     };
+    ensure!(
+        !adaptive || placement == 3,
+        "adaptive check requires DCS_GAZE_RESEAT=3"
+    );
     let mut check = Check::new(placement);
+    check.timeline = adaptive.then(Timeline::default);
     let session = xr::run(|ready| {
         let batch = receive(rx, WIDTH)?;
         check.frame(Instant::now(), ready, batch)
@@ -282,6 +392,74 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_timeline_covers_retries_saccades_winks_and_recovery() {
+        let mut check = Check::new(3);
+        check.timeline = Some(Timeline::default());
+        let start = Instant::now();
+        // Deliberately lose the first 4s center attempt to a closed eye.
+        let end = 4000 + 42400 + 4 * 1600 + 2700 + 20000;
+        for ms in (0..=end).step_by(20) {
+            let mut frame = sample(ms);
+            if ms < 4000 {
+                frame[2] = 0.9;
+            }
+            let mut batch = vec![frame];
+            if ms == 6200 {
+                batch.push(sample(6201)); // received together
+            }
+            let result = check
+                .frame(start + Duration::from_millis(ms), true, batch)
+                .unwrap();
+            if (46400..55500).contains(&ms) {
+                let index = ((ms - 46400) / 1600).min(4) as usize;
+                let [x, y] = POST[index];
+                assert_eq!(result, Some((x as f32, y as f32, Cue::Normal)));
+            }
+            assert_eq!(result.is_none(), ms == end);
+        }
+        let dir = std::env::temp_dir().join(format!("gaze-adaptive-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        check.finish(&dir, Ok(())).unwrap();
+        let file = dir.join("training.json");
+        let data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(data["post_targets_deg"], json!(POST));
+        assert_eq!(data["post_ms"][0][0], 0);
+        assert_eq!(data["post_ms"][4][99], 1980);
+        let rows = data["timeline"].as_array().unwrap();
+        assert_eq!(rows.len(), end as usize / 20 + 2);
+        assert_eq!(rows[310]["ms"], 6200);
+        assert_eq!(rows[311]["ms"], 6200);
+        assert_eq!(rows[311]["frame"][6], 6201.);
+        assert!(rows
+            .windows(2)
+            .all(|p| p[0]["ms"].as_u64() <= p[1]["ms"].as_u64()));
+        assert!(rows[..300].iter().all(|r| r["scored"] == false));
+        assert_eq!(rows[300]["scored"], true);
+        for (phase, key, count) in [
+            ("grid", "grid", 10),
+            ("cue", "cues", 8),
+            ("post", "post", 5),
+            ("recovery", "recovery", 1),
+        ] {
+            for i in 0..count {
+                let scored = rows
+                    .iter()
+                    .filter(|r| r["phase"] == phase && r["index"] == i && r["scored"] == true)
+                    .map(|r| &r["frame"]);
+                let block = if phase == "recovery" {
+                    &data[key]
+                } else {
+                    &data[key][i]
+                };
+                assert!(scored.eq(block.as_array().unwrap().iter()));
+            }
+        }
+        fs::remove_file(file).unwrap();
+        fs::remove_file(dir.join("report.json")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn records_three_placements_with_winks_only_after_all_grids() {
         for placement in 1..=3 {
             let mut c = Check::new(placement);
@@ -338,6 +516,8 @@ mod tests {
                 0o600
             );
             let data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert!(data.get("timeline").is_none());
+            assert!(data.get("post").is_none());
             assert_eq!(data["placement"], placement);
             assert_eq!(data["grid"][0].as_array().unwrap().len(), 100);
             assert_eq!(data["grid"][0][0][6], 2000.);
