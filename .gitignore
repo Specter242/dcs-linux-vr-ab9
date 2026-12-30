@@ -72,3 +72,10 @@
 !/gaze-calibration/src/xr.rs
 !/gaze-calibration/run-calibration
 !/gaze-calibration/README.md
+!/gaze-calibration/src/adaptive.rs
+!/gaze-calibration/adaptive_fit.py
+!/gaze-calibration/test_adaptive_fit.py
+!/gaze-calibration/wink_fit.py
+!/gaze-calibration/test_wink_fit.py
+!/gaze-calibration/adaptive.py
+!/gaze-calibration/test_adaptive.py
