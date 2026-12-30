@@ -36,6 +36,8 @@
 !dcs-runtime.patch
 !go-bsb-cams-dcs.patch
 !baballonia-wink.patch
+!baballonia-fast.patch
+!test_baballonia_fast.sh
 !test_wink_guard.sh
 !test_runtime.py
 !dcs-vr-record

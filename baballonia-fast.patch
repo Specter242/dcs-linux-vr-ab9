@@ -1,0 +1,438 @@
+diff --git a/src/Baballonia.IPCameraCapture/IPCameraCapture.cs b/src/Baballonia.IPCameraCapture/IPCameraCapture.cs
+index d9afac6..df7e317 100644
+--- a/src/Baballonia.IPCameraCapture/IPCameraCapture.cs
++++ b/src/Baballonia.IPCameraCapture/IPCameraCapture.cs
+@@ -49,7 +49,7 @@ public sealed class IpCameraCapture(string url, ILogger<IpCameraCapture> logger)
+             cli.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
+                 Convert.ToBase64String(Encoding.ASCII.GetBytes($"{login}:{password}")));
+
+-        using var stream = await cli.GetStreamAsync(url).ConfigureAwait(false);
++        using var stream = await cli.GetStreamAsync(url, tok).ConfigureAwait(false);
+
+         var streamBuffer = new byte[chunkMaxSize];      // Stream chunk read
+         var frameBuffer = new byte[frameBufferSize];    // Frame buffer
+@@ -63,6 +63,7 @@ public sealed class IpCameraCapture(string url, ILogger<IpCameraCapture> logger)
+         while (true)
+         {
+             var streamLength = await stream.ReadAsync(streamBuffer, 0, chunkMaxSize, tok).ConfigureAwait(false);
++            if (streamLength == 0) return;
+             ParseStreamBuffer(frameBuffer, ref frameIdx, streamLength, streamBuffer, ref inPicture, ref previous, ref current);
+         };
+     }
+@@ -117,26 +118,35 @@ public sealed class IpCameraCapture(string url, ILogger<IpCameraCapture> logger)
+         {
+             previous = current;
+             current = streamBuffer[idx++];
++            if (frameIdx >= frameBuffer.Length)
++            {
++                // Drop the oversized frame and resume searching for the next SOI.
++                inPicture = false;
++                if (previous == PicMarker && current == PicStart)
++                {
++                    frameIdx = 2;
++                    inPicture = true;
++                }
++                return;
++            }
+             frameBuffer[frameIdx++] = current;
+
+             // JPEG picture end ?
+             if (previous == PicMarker && current == PicEnd)
+             {
+-                // Using a memory stream this way prevent arrays copy and allocations
+-                using (var s = new MemoryStream(frameBuffer, 0, frameIdx))
++                inPicture = false;
++                try
+                 {
+-                    try
+-                    {
+-                        var mat = Mat.FromImageData(TrimEnd(frameBuffer));
+-                        SetRawMat(mat);
+-                    }
+-                    catch (Exception)
+-                    {
+-                        // We don't care about badly decoded pictures
+-                    }
++                    // Preserve the existing color decode. Only this JPEG is valid,
++                    // even if the preceding JPEG was longer.
++                    var mat = Mat.FromImageData(frameBuffer.AsSpan(0, frameIdx), ImreadModes.Color);
++                    if (mat.Empty()) mat.Dispose();
++                    else SetRawMat(mat);
++                }
++                catch (OpenCVException)
++                {
++                    // A malformed frame must not stop subsequent acquisitions.
+                 }
+-
+-                inPicture = false;
+                 return;
+             }
+         } while (idx < streamLength);
+@@ -148,13 +158,4 @@ public sealed class IpCameraCapture(string url, ILogger<IpCameraCapture> logger)
+         IsReady = false;
+         return Task.FromResult(true);
+     }
+-
+-    private static byte[] TrimEnd(byte[] array)
+-    {
+-        int lastIndex = Array.FindLastIndex(array, b => b != 0);
+-
+-        Array.Resize(ref array, lastIndex + 1);
+-
+-        return array;
+-    }
+ }
+diff --git a/src/Baballonia/Services/Inference/Converters/MatToFloatMatConverter.cs b/src/Baballonia/Services/Inference/Converters/MatToFloatMatConverter.cs
+index b08042a..0f6f058 100644
+--- a/src/Baballonia/Services/Inference/Converters/MatToFloatMatConverter.cs
++++ b/src/Baballonia/Services/Inference/Converters/MatToFloatMatConverter.cs
+@@ -1,7 +1,6 @@
+ ﻿using Microsoft.ML.OnnxRuntime.Tensors;
+ using OpenCvSharp;
+ using System;
+-using System.Runtime.InteropServices;
+
+ namespace Baballonia.Services.Inference;
+
+@@ -9,44 +8,42 @@ public class MatToFloatTensorConverter : IImageConverter
+ {
+     public void Convert(Mat input, DenseTensor<float> outTensor)
+     {
+-        Mat resultMat;
+-        if (input.Type() != MatType.CV_32FC(input.Channels()))
++        int channels = input.Channels();
++        int height = outTensor.Dimensions[2];
++        int width = outTensor.Dimensions[3];
++        int pixels = height * width;
++        if (input.Type() == MatType.CV_8UC(channels) && input.IsContinuous() &&
++            input.Rows == height && input.Cols == width && outTensor.Dimensions[1] == channels &&
++            !outTensor.IsReversedStride)
+         {
+-            resultMat = new Mat();
+-            input.ConvertTo(resultMat, MatType.CV_32FC(input.Channels()), 1f / 255f);
+-        }
+-        else
+-        {
+-            resultMat = input;
+-        }
+-        Cv2.Resize(resultMat, resultMat, new Size(outTensor.Dimensions[2], outTensor.Dimensions[3]));
+-        if (!resultMat.IsContinuous())
+-        {
+-            resultMat = resultMat.Clone(); // Make it continuous
++            // Normal image path. Write normalized NCHW directly into ONNX's
++            // existing tensor. Reshape is just a single-channel header.
++            using var flat = input.Reshape(1);
++            var source = flat.AsSpan<byte>();
++            var output = outTensor.Buffer.Span;
++            for (int c = 0; c < channels; c++)
++            {
++                var plane = output.Slice(c * pixels, pixels);
++                for (int p = 0; p < plane.Length; p++)
++                    plane[p] = source[p * channels + c] * (1f / 255f);
++            }
++            GC.KeepAlive(flat);
++            return;
+         }
+
+-        int height = resultMat.Rows;
+-        int width = resultMat.Cols;
+-        int channels = resultMat.Channels();
+-
+-        IntPtr matPtr = resultMat.Data;
+-
+-        int totalElements = height * width * channels;
+-
+-        float[] buffer = new float[totalElements];
+-        Marshal.Copy(matPtr, buffer, 0, totalElements);
+-
+-        // Convert HWC to NCHW
++        // Preserve conversion-before-resize for other image sources, and
++        // never resize or dispose an input borrowed from the caller.
++        using var converted = new Mat();
++        input.ConvertTo(converted, MatType.CV_32FC(channels),
++            input.Type() == MatType.CV_32FC(channels) ? 1 : 1f / 255f);
++        if (converted.Rows != height || converted.Cols != width)
++            Cv2.Resize(converted, converted, new Size(width, height));
++        using var single = converted.Reshape(1);
++        var values = single.AsSpan<float>();
+         for (int y = 0; y < height; y++)
+-        {
+             for (int x = 0; x < width; x++)
+-            {
+-                int pixelIndex = (y * width + x) * channels;
+                 for (int c = 0; c < channels; c++)
+-                {
+-                    outTensor[0, c, y, x] = buffer[pixelIndex + c];
+-                }
+-            }
+-        }
++                    outTensor[0, c, y, x] = values[(y * width + x) * channels + c];
++        GC.KeepAlive(single);
+     }
+ }
+diff --git a/src/Baballonia/Services/Inference/ImageCollector.cs b/src/Baballonia/Services/Inference/ImageCollector.cs
+index 9fea32b..2874b7c 100644
+--- a/src/Baballonia/Services/Inference/ImageCollector.cs
++++ b/src/Baballonia/Services/Inference/ImageCollector.cs
+@@ -1,48 +1,40 @@
+ ﻿using OpenCvSharp;
+-using System.Collections.Generic;
+-using System.Linq;
++using System;
+
+ namespace Baballonia.Services.Inference;
+
+-public class ImageCollector : IImageTransformer
++public class ImageCollector : IImageTransformer, IDisposable
+ {
+-    private Queue<Mat> ImageQueue = new();
++    // Four right/left pairs, newest first. Recycle only the oldest two
++    // planes. Merge copies into a separate Mat owned by the caller.
++    private readonly Mat[] _planes = new Mat[8];
++    private int _warmup = 4;
++
+     public Mat? Apply(Mat image)
+     {
+-        Mat[] split = image.Split();
+-        foreach (var mat in split)
++        var right = _planes[6] ?? new Mat();
++        var left = _planes[7] ?? new Mat();
++        Array.Copy(_planes, 0, _planes, 2, 6);
++        _planes[0] = right;
++        _planes[1] = left;
++        Cv2.ExtractChannel(image, right, 1);
++        Cv2.ExtractChannel(image, left, 0);
++        Cv2.EqualizeHist(right, right);
++        Cv2.EqualizeHist(left, left);
++        if (_warmup > 0)
+         {
+-            Cv2.EqualizeHist(mat, mat);
+-        }
+-
+-        Mat merged = new Mat();
+-        // swap left and right because inference requires them in that way
+-        Cv2.Merge(split.Reverse().ToArray(), merged);
+-
+-        ImageQueue.Enqueue(merged);
+-
+-        if (ImageQueue.Count < 5)
++            _warmup--;
+             return null;
+-
+-        var removed = ImageQueue.Dequeue();
+-        removed.Dispose();
+-
+-        // feed the most recent matrix here at the start
+-        var last4 = ImageQueue.Skip(ImageQueue.Count - 4).Take(4).Reverse().ToArray();
+-
+-        var channels = new List<Mat>();
+-        foreach (var m in last4)
+-        {
+-            Mat[] splitChannels = Cv2.Split(m);
+-            channels.AddRange(splitChannels);
+         }
+
+-        Mat octoMatrix = new Mat();
+-        Cv2.Merge(channels.ToArray(), octoMatrix);
+-
+-        foreach (var channel in channels)
+-            channel.Dispose();
++        var result = new Mat();
++        Cv2.Merge(_planes, result);
++        return result;
++    }
+
+-        return octoMatrix;
++    public void Dispose()
++    {
++        foreach (var plane in _planes)
++            plane?.Dispose();
+     }
+ }
+diff --git a/src/Baballonia/Services/Inference/Transformers/DualImageTransformer.cs b/src/Baballonia/Services/Inference/Transformers/DualImageTransformer.cs
+index 8442055..0e72cad 100644
+--- a/src/Baballonia/Services/Inference/Transformers/DualImageTransformer.cs
++++ b/src/Baballonia/Services/Inference/Transformers/DualImageTransformer.cs
+@@ -23,14 +23,10 @@ public class DualImageTransformer : IImageTransformer
+         using var rightRoi = new Mat(image, rightHalf);
+
+         // transform both simultaneously with same settings
+-        var leftTransformed = LeftTransformer.Apply(leftRoi);
+-        var rightTransformed =  RightTransformer.Apply(rightRoi);
++        using var leftTransformed = LeftTransformer.Apply(leftRoi);
++        using var rightTransformed = RightTransformer.Apply(rightRoi);
+         if (leftTransformed == null || rightTransformed == null)
+-        {
+-            leftTransformed?.Dispose();
+-            rightTransformed?.Dispose();
+             return null;
+-        }
+
+         var combined = new Mat();
+         Cv2.Merge([leftTransformed, rightTransformed], combined);
+diff --git a/src/Baballonia/Services/Inference/VideoSources/SingleCameraSource.cs b/src/Baballonia/Services/Inference/VideoSources/SingleCameraSource.cs
+index a00b398..8423fcb 100644
+--- a/src/Baballonia/Services/Inference/VideoSources/SingleCameraSource.cs
++++ b/src/Baballonia/Services/Inference/VideoSources/SingleCameraSource.cs
+@@ -49,6 +49,12 @@ public class SingleCameraSource : IVideoSource
+         if (rawMat == null)
+             return null;
+
++        if (rawMat.Empty())
++        {
++            rawMat.Dispose();
++            return null;
++        }
++
+         CameraSize.Width = rawMat.Width;
+         CameraSize.Height = rawMat.Height;
+
+@@ -60,6 +66,7 @@ public class SingleCameraSource : IVideoSource
+         }
+         else
+         {
++            using var owned = rawMat;
+             var convertedMat = new Mat();
+             Cv2.CvtColor(rawMat, convertedMat,
+                 (rawMat.Channels() == 1)
+diff --git a/src/Baballonia/Services/ParameterSenderService.cs b/src/Baballonia/Services/ParameterSenderService.cs
+index d98f6fa..aee92a6 100644
+--- a/src/Baballonia/Services/ParameterSenderService.cs
++++ b/src/Baballonia/Services/ParameterSenderService.cs
+@@ -4,7 +4,6 @@ using Microsoft.Extensions.Hosting;
+ using Microsoft.Extensions.Logging;
+ using OscCore;
+ using System;
+-using System.Collections.Concurrent;
+ using System.Collections.Generic;
+ using System.Linq;
+ using System.IO;
+@@ -25,8 +24,10 @@ public class ParameterSenderService : BackgroundService
+     private string _prefix = "";
+     private bool _sendNativeVrcEyeTracking;
+     private bool _useDfr;
+-    private readonly ConcurrentQueue<OscMessage> _vrcftQueue = new();
+-    private readonly ConcurrentQueue<OscMessage> _dfrQueue = new();
++    private readonly Queue<OscMessage> _vrcftQueue = new();
++    private readonly Queue<OscMessage> _dfrQueue = new();
++    private readonly object _pending = new();
++    private readonly SemaphoreSlim _ready = new(0, 1);
+     private long _eyeUpdates;
+     private DateTime _nextStatusWrite;
+     private readonly string? _gazeStatusFile = Environment.GetEnvironmentVariable("BABALLONIA_GAZE_STATUS_FILE");
+@@ -126,25 +127,40 @@ public class ParameterSenderService : BackgroundService
+         {
+             try
+             {
+-                _prefix = _localSettingsService.ReadSetting<string>("AppSettings_OSCPrefix");
+-                _sendNativeVrcEyeTracking = _localSettingsService.ReadSetting<bool>("VRC_UseNativeTracking");
+-                _useDfr = _localSettingsService.ReadSetting<bool>("AppSettings_UseDFR");
+-                await SendAndClearQueue(cancellationToken);
+-                await Task.Delay(10, cancellationToken);
++                lock (_pending)
++                {
++                    _prefix = _localSettingsService.ReadSetting<string>("AppSettings_OSCPrefix");
++                    _sendNativeVrcEyeTracking = _localSettingsService.ReadSetting<bool>("VRC_UseNativeTracking");
++                    _useDfr = _localSettingsService.ReadSetting<bool>("AppSettings_UseDFR");
++                }
++                // Wake immediately on a complete update. The timeout keeps
++                // diagnostics and settings fresh when the cameras are idle.
++                await _ready.WaitAsync(250, cancellationToken);
++                await SendPending(cancellationToken);
++            }
++            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
++            {
++                break;
+             }
+             catch (Exception ex)
+             {
+                 _logger.LogError(ex, "Parameter sender loop failed");
++                await Task.Delay(100, cancellationToken);
+             }
+         }
+     }
+
+     private void ExpressionUpdateHandler(ProcessingLoopService.Expressions expressions)
+     {
+-        if (expressions.EyeExpression != null)
+-            ProcessEyeExpressionData(expressions.EyeExpression);
+-        if (expressions.FaceExpression != null)
+-            ProcessFaceExpressionData(expressions.FaceExpression);
++        lock (_pending)
++        {
++            if (expressions.EyeExpression != null)
++                ProcessEyeExpressionData(expressions.EyeExpression);
++            if (expressions.FaceExpression != null)
++                ProcessFaceExpressionData(expressions.FaceExpression);
++            if (_ready.CurrentCount == 0)
++                _ready.Release();
++        }
+     }
+
+     private void ProcessEyeExpressionData(float[] expressions)
+@@ -172,7 +188,7 @@ public class ParameterSenderService : BackgroundService
+             ProcessNativeVrcEyeTracking(expressions, _vrcftQueue);
+     }
+
+-    private void ProcessNativeVrcEyeTracking(float[] expressions, ConcurrentQueue<OscMessage> queue)
++    private void ProcessNativeVrcEyeTracking(float[] expressions, Queue<OscMessage> queue)
+     {
+         var leftEyeX = expressions[0];
+         var leftEyeY = expressions[1];
+@@ -217,17 +233,23 @@ public class ParameterSenderService : BackgroundService
+         }
+     }
+
+-    private async Task SendAndClearQueue(CancellationToken cancellationToken)
++    private async Task SendPending(CancellationToken cancellationToken)
+     {
+-        if (!_vrcftQueue.IsEmpty)
++        OscMessage[] messages, vrcft;
++        long eyeUpdates;
++        // Detach whole updates before any asynchronous I/O. A producer may
++        // append the next frame while either socket send is in progress.
++        lock (_pending)
+         {
+-            await _vrcftModuleSendService.Send(_vrcftQueue.ToArray(), cancellationToken);
++            messages = _dfrQueue.ToArray();
++            _dfrQueue.Clear();
++            vrcft = _vrcftQueue.ToArray();
+             _vrcftQueue.Clear();
++            eyeUpdates = _eyeUpdates;
+         }
+
+-        if (!_dfrQueue.IsEmpty)
++        if (messages.Length != 0)
+         {
+-            var messages = _dfrQueue.ToArray();
+             if (await _dfrSendService.Send(messages, cancellationToken))
+             {
+                 _dfrMessagesSent += messages.Length;
+@@ -235,7 +257,7 @@ public class ParameterSenderService : BackgroundService
+                 {
+                     var status = JsonSerializer.Serialize(new {
+                         timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0,
+-                        eyeUpdates = _eyeUpdates,
++                        eyeUpdates,
+                         dfrMessagesSent = _dfrMessagesSent
+                     });
+                     File.WriteAllText(_gazeStatusFile + ".tmp", status);
+@@ -243,14 +265,16 @@ public class ParameterSenderService : BackgroundService
+                     _nextStatusWrite = DateTime.UtcNow.AddSeconds(1);
+                 }
+             }
+-            _dfrQueue.Clear();
+         }
+
++        if (vrcft.Length != 0)
++            await _vrcftModuleSendService.Send(vrcft, cancellationToken);
++
+         if (DateTime.UtcNow >= _nextDiagnostic)
+         {
+             _logger.LogInformation(
+                 "Eye OSC diagnostic: useDFR={UseDfr}, eyeUpdates={EyeUpdates}, dfrMessagesSent={DfrMessagesSent}",
+-                _useDfr, _eyeUpdates, _dfrMessagesSent);
++                _useDfr, eyeUpdates, _dfrMessagesSent);
+             _nextDiagnostic = DateTime.UtcNow.AddSeconds(5);
+         }
+     }
