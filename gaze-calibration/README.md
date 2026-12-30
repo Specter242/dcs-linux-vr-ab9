@@ -14,6 +14,13 @@ default is one pass with the fast streamer. The temporal model sees four
 frames, so different rates cover different amounts of eye movement.
 Keep each candidate with the model and camera build that produced it.
 
+If noisy fixations prevent completing the grid, run
+`DCS_GAZE_DIAGNOSTIC=1 dcs-gaze-session --camera fast --passes 2`.
+This measures targets even when the 90th-percentile radius exceeds 3°.
+The blink, sample count and timing checks still apply. Diagnostic reports
+have `diagnostic_only: true` and `accepted: false`. They can include estimated
+corrections for analysis, but the test never writes a candidate in this mode.
+
 The launcher uses the GPU queue and Monado. Private network and process
 namespaces isolate the camera and unfiltered gaze stream and clean up the
 tracker on cancellation. Baballonia runs under Xvfb with a temporary settings copy and a

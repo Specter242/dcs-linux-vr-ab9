@@ -59,6 +59,7 @@ fn decode(packet: &[u8], counts: &mut Counts) -> Option<Sample> {
 
 #[derive(Default)]
 struct Trial {
+    diagnostic: bool,
     start: Option<Instant>,
     last: Option<Instant>,
     first_sample: Option<Instant>,
@@ -117,7 +118,16 @@ impl Trial {
                 .first_sample
                 .is_some_and(|first| now.duration_since(first) >= Duration::from_millis(500))
                 && usable;
-            if let Some((pair, scatter)) = valid.then(|| fit::fixation(&self.samples)).flatten() {
+            if let Some((pair, scatter)) = valid
+                .then(|| {
+                    if self.diagnostic {
+                        fit::summarize(&self.samples)
+                    } else {
+                        fit::fixation(&self.samples)
+                    }
+                })
+                .flatten()
+            {
                 self.closure_medians
                     .push(median_closure(&self.all_lids).context("missing lid data")?);
                 self.usable_medians
@@ -127,7 +137,7 @@ impl Trial {
                 self.retries = 0;
                 self.reset();
                 eprintln!(
-                    "Accepted target {} of {}",
+                    "Measured target {} of {}",
                     self.rows.len(),
                     TRAIN.len() + CHECK.len()
                 );
@@ -180,7 +190,11 @@ fn main() -> Result<()> {
         .context("choose a new output directory")?;
     let rx = UdpSocket::bind("127.0.0.1:19021")?;
     rx.set_nonblocking(true)?;
-    let mut trial = Trial::default();
+    let mut trial = Trial {
+        diagnostic: std::env::var_os("DCS_GAZE_DIAGNOSTIC").as_deref()
+            == Some(std::ffi::OsStr::new("1")),
+        ..Trial::default()
+    };
     let mut batch = Vec::new();
     let mut packet = [0u8; 25];
     let session = xr::run(|ready| {
@@ -217,6 +231,13 @@ fn finish(dir: &Path, trial: &Trial, session: Result<()>) -> Result<()> {
         .chain(CHECK)
         .take(trial.rows.len())
         .collect();
+    report["diagnostic_only"] = trial.diagnostic.into();
+    if trial.diagnostic {
+        report["accepted"] = false.into();
+        if report.get("reason").is_none() {
+            report["reason"] = "diagnostic run only".into();
+        }
+    }
     report["completed_targets"] = trial.rows.len().into();
     report["targets_deg"] = serde_json::json!(targets);
     report["median_deg"] = serde_json::json!(trial.rows);
@@ -226,7 +247,7 @@ fn finish(dir: &Path, trial: &Trial, session: Result<()>) -> Result<()> {
     report["fixation_p90_radius_deg"] = serde_json::json!(trial.scatter);
     save(&dir.join("report.json"), &report)?;
     let (_, profile) = result?;
-    if let Some(profile) = profile {
+    if let Some(profile) = profile.filter(|_| !trial.diagnostic) {
         save(&dir.join("candidate.json"), &profile)?;
         println!("Candidate saved for review. Active settings unchanged.");
     } else {
@@ -314,6 +335,46 @@ mod tests {
             serde_json::json!([0.6, 0.1])
         );
         assert_eq!(trial.failures[0]["usable_frames"], 0);
+    }
+    #[test]
+    fn diagnostic_never_activates_a_fit() {
+        let mut trial = Trial {
+            diagnostic: true,
+            ..Trial::default()
+        };
+        let t = Instant::now();
+        let mut dot = fit::CENTER;
+        for n in 0..3200 {
+            let [x, y] = dot;
+            let jitter = match n % 5 {
+                0 => 6.,
+                1 => -6.,
+                _ => 0.,
+            };
+            let pair = [[x + 2. + jitter, y], [x + 2., y]];
+            let Some(next) = trial
+                .frame(t + Duration::from_millis(n * 16), true, &[open(pair)])
+                .unwrap()
+            else {
+                break;
+            };
+            dot = next;
+        }
+        assert!(fit::evaluate(&trial.rows, &trial.usable_medians)
+            .unwrap()
+            .1
+            .is_some());
+        assert!(trial.scatter.iter().all(|s| s[0] > 3.));
+        let dir = std::env::temp_dir().join(format!("gaze-diag-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        finish(&dir, &trial, Ok(())).unwrap();
+        assert!(!dir.join("candidate.json").exists());
+        let path = dir.join("report.json");
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(data["accepted"], false);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn synthetic_session() {
