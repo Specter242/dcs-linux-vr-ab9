@@ -26,6 +26,7 @@ DLL = ROOT / "calibration/Baballonia.dll"
 FAST = ROOT / "calibration/fast"
 CAM_MODULE = "Baballonia.IPCameraCapture.dll"
 QUICK = ROOT / "calibration/quick.py"
+ADAPTIVE = ROOT / "calibration/adaptive.py"
 PYTHON = ROOT / "calibration/fit-env/bin/python"
 TRAINER = ROOT / "calibration/train_gaze.py"
 RESEAT = ROOT / "calibration/reseat.py"
@@ -134,7 +135,21 @@ def quick_inputs(series, placement, camera):
     return candidates, expected, previous
 
 
-def acquire(run, camera, passes, personalize, placement):
+def check_adaptive(path, camera):
+    cfg = json.loads(path.read_text())
+    versions = cfg["versions"]
+    if (cfg.get("version") != 1 or cfg.get("diagnostic_only") is not True
+            or cfg.get("accepted") is not False or cfg["camera_sha256"] != digest(CAMERAS[camera])
+            or cfg["source_sha256"] != digest(model_path())
+            or cfg["binary_sha256"] != digest(PROGRAM)
+            or versions["tracker"] != digest(FAST / DLL.name)
+            or versions["capture"] != digest(FAST / CAM_MODULE)
+            or versions["probe"] != digest(TRAINER) or not ADAPTIVE.is_file()):
+        raise SystemExit("Adaptive trial requires the frozen model, probe, tracker and camera builds")
+    sp.run([PROGRAM, "--replay-adaptive", path], stdin=sp.DEVNULL, check=True, timeout=5)
+
+
+def acquire(run, camera, passes, personalize, placement, adaptive):
     # This stage runs in a private network namespace. Keep all tracker writes
     # and UI separate from the user's real settings and desktop.
     env = dict(os.environ, BABALLONIA_DCS_CALIBRATION_STREAM="1")
@@ -156,6 +171,9 @@ def acquire(run, camera, passes, personalize, placement):
         "calibrator_sha256": digest(PROGRAM),
         "diagnostic_only": os.environ.get("DCS_GAZE_DIAGNOSTIC") == "1",
     }
+    if adaptive:
+        metadata["adaptive_sha256"] = digest(run / "adaptive.json")
+        metadata["diagnostic_only"] = True
     manifest = run / "session.json"
     manifest.write_text(json.dumps(metadata, indent=2))
     tracker_log = run / "tracker.log"
@@ -204,7 +222,7 @@ def acquire(run, camera, passes, personalize, placement):
                     raise SystemExit(f"Fixation pass {number} stopped. Check {run / output} for a report.")
 
 
-def session(options, personalize, verify_fit, camera, series, placement):
+def session(options, personalize, verify_fit, camera, series, placement, adaptive):
     if os.environ.get("OFFLOAD_HOST") != "local" or socket.gethostname().lower() != "specdesk":
         raise SystemExit("Requires a local Specdesk GPU grant")
     if (RUNTIME / "monado_comp_ipc").exists() or sp.run([
@@ -215,7 +233,10 @@ def session(options, personalize, verify_fit, camera, series, placement):
     run = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=STATE))
     print(f"Calibration run: {run}", flush=True)
     source = model_path()
-    if placement:
+    if adaptive:
+        shutil.copyfile(adaptive, run / "adaptive.json")
+        check_adaptive(run / "adaptive.json", camera)
+    elif placement:
         candidates, versions, previous = quick_inputs(series, placement, camera)
         shutil.copyfile(candidates, run / "candidates.json")
         if digest(run / "candidates.json") != versions["candidates"]:
@@ -258,7 +279,10 @@ def session(options, personalize, verify_fit, camera, series, placement):
 
     if personalize:
         (run / "probe.onnx").unlink()
-        if placement:
+        if adaptive:
+            sp.run([PYTHON, ADAPTIVE, "score", run, PROGRAM], check=True, timeout=90,
+                   env=dict(os.environ, OPENBLAS_NUM_THREADS="1"))
+        elif placement:
             result = run / "result"
             sp.run([PYTHON, QUICK, "score", source, run / "candidates.json", *previous, result,
                     "--output", run / "quick-report.json"], check=True, timeout=60,
@@ -302,12 +326,24 @@ def main():
                         help="score frozen gaze weights on a fresh headset placement")
     parser.add_argument("--series", type=Path, help="private directory containing candidates.json")
     parser.add_argument("--placement", type=int, choices=[1, 2, 3], help="one short refit check")
+    parser.add_argument("--adaptive-check", type=Path, metavar="MODEL_JSON",
+                        help="test a frozen adaptive tracker with post-wink direction changes")
     args = parser.parse_args()
     for name in ("DCS_GAZE_RESEAT", "DCS_GAZE_SKIP_WINKS"):
         os.environ.pop(name, None)
-    if bool(args.series) != bool(args.placement):
+    os.environ.pop("DCS_GAZE_ADAPTIVE", None)
+    if args.adaptive_check:
+        if args.placement or args.series or args.verify_fit or args.passes != 1:
+            parser.error("Adaptive validation requires a standalone pass")
+        args.adaptive_check = args.adaptive_check.resolve()
+        if not args.acquire:
+            check_adaptive(args.adaptive_check, args.camera)
+        args.placement = 3
+        args.personalize = True
+        os.environ.update(DCS_GAZE_ADAPTIVE="1", DCS_GAZE_RESEAT="3")
+    elif bool(args.series) != bool(args.placement):
         parser.error("Use --series together with --placement")
-    if args.placement:
+    elif args.placement:
         if args.verify_fit or args.passes != 1:
             parser.error("Record only one short placement at a time")
         args.series = args.series.resolve()
@@ -321,7 +357,9 @@ def main():
         check_fit(args.verify_fit, args.camera)
     check(args.camera)
     options = ["--camera", args.camera, "--passes", str(args.passes)]
-    if args.placement:
+    if args.adaptive_check:
+        options.extend(["--adaptive-check", str(args.adaptive_check)])
+    elif args.placement:
         options.extend(["--series", str(args.series), "--placement", str(args.placement)])
     os.environ.pop("DCS_GAZE_TRAINING", None)
     if args.personalize:
@@ -336,9 +374,9 @@ def main():
     elif args.acquire:
         if os.environ.get("OFFLOAD_HOST") != "local":
             raise SystemExit("No active local grant")
-        acquire(args.acquire, args.camera, args.passes, args.personalize, args.placement)
+        acquire(args.acquire, args.camera, args.passes, args.personalize, args.placement, args.adaptive_check)
     elif args.granted:
-        session(options, args.personalize, args.verify_fit, args.camera, args.series, args.placement)
+        session(options, args.personalize, args.verify_fit, args.camera, args.series, args.placement, args.adaptive_check)
     else:
         if args.verify_fit:
             options.extend(["--verify-fit", str(args.verify_fit)])
