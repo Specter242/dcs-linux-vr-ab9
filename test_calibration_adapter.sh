@@ -4,7 +4,16 @@ set -euo pipefail
 src=${1:?Pass the patched Baballonia source directory}
 tmp=$(mktemp -d)
 trap 'rm -rf -- "${tmp:?}"' EXIT
-cp "$src/src/Baballonia/Services/Inference/DcsCalibration.cs" "$tmp/"
+inference="$src/src/Baballonia/Services/Inference"
+cp "$inference"/{DcsCalibration,WinkGuard}.cs "$tmp/"
+# The guard needs the calibrated visible eye before it copies that channel.
+awk '
+    /_calibration.Process\(inferenceResult\)/ { calibration = NR }
+    /_winkGuard.Prepare\(inferenceResult\)/ { guard = NR }
+    /Filter.Filter\(inferenceResult\)/ { filter = NR }
+    /_winkGuard.AfterFilter\(inferenceResult\)/ { after = NR }
+    END { exit !(calibration && calibration < guard && guard < filter && filter < after) }
+' "$inference/EyeProcessingPipeline.cs"
 cd "$tmp"
 cat > Test.csproj <<'PROJECT'
 <Project Sdk="Microsoft.NET.Sdk">
@@ -37,6 +46,9 @@ Check(DcsCalibration.FromEnvironment() == null, "opt-in");
 const string profile = """
 {"version":1,"eyes":[{"x":[2,1.1,-0.2],"y":[1,0.1,0.9]},{"x":[-1,0.7,0.2],"y":[-4,-0.1,1.2]}]}
 """;
+const string curved = """
+{"version":2,"eyes":[{"x":[0,1,0,2,-3,1],"y":[0,0,1,-1,2,4]},{"x":[0,1,0,-6,1,1],"y":[0,0,1,3,-2,-2]}]}
+""";
 Environment.SetEnvironmentVariable(file, "test.json");
 foreach (var bad in new[] {
     null, "!!", "null", "{}", """{"version":1,"eyes":[null,null]}""",
@@ -46,7 +58,12 @@ foreach (var bad in new[] {
     profile.Replace("[2,1.1,-0.2]", "null"), profile.Replace("2,1.1", "1.1"),
     profile.Replace("\"eyes\"", "\"extra\":0,\"eyes\""),
     profile.Replace("\"version\":1", "\"version\":1,\"version\":1"),
-    profile.Replace("\"version\":1", "\"version\":2") })
+    profile.Replace("\"version\":1", "\"version\":2"),
+    curved.Replace("\"version\":2", "\"version\":1"),
+    curved.Replace("\"version\":2", "\"version\":3"),
+    curved.Replace("-6,1,1", "-6.01,0,0"), curved.Replace("-6,1,1", "-6,1,1.01"),
+    curved.Replace("-6,1,1", "-6,1"), curved.Replace("-6,1,1", "1e500,0,0"),
+    curved.Replace("-6,1,1", "1,1,1,1"), curved.Replace("1,3,-2,-2", "0.64,3,-2,-2") })
 {
     if (bad != null) File.WriteAllText("test.json", bad);
     try { DcsCalibration.FromEnvironment()?.Dispose(); }
@@ -80,11 +97,39 @@ Check(rx.Receive(packet) == 24, "datagram size");
 for (int i = 0; i < 6; i++)
     Check(BinaryPrimitives.ReadSingleLittleEndian(packet[(i * 4)..]) == original[i], "raw stream");
 Check(rx.Available == 0, "invalid samples not emitted");
+File.WriteAllText("test.json", curved);
+using (var nonlinear = DcsCalibration.FromEnvironment()!)
+{
+    static float Raw(double angle) => (float)(0.5 + angle / 90);
+    float[] sample = [Raw(-5), Raw(10), 0.1f, Raw(25), Raw(-30), 0.2f];
+    foreach (int shut in new[] { 0, 3 })
+    {
+        values = (float[])sample.Clone();
+        values[shut + 2] = 0.9f;
+        var raw = (float[])values.Clone();
+        Check(nonlinear.Process(values), "nonlinear map");
+        Check(Near(values[0], -5.25) && Near(values[1], 10.9375), "quadratic basis");
+        Check(Near(values[3], 28) && Near(values[4], -36), "bounded curvature with linear motion");
+        Check(rx.Receive(packet) == 24, "v2 packet");
+        for (int i = 0; i < 6; i++)
+            Check(BinaryPrimitives.ReadSingleLittleEndian(packet[(i * 4)..]) == raw[i], "v2 raw stream");
+        var guard = new WinkGuard();
+        Check(guard.Prepare(values), "wink after correction");
+        for (int i = 0; i < 2; i++)
+            Check(values[i] == values[i + 3], "visible channel copied");
+        Check(Near(values[1], shut == 0 ? -36 : 10.9375), "visible channel calibration");
+        Check(values[2] == raw[2] && values[5] == raw[5], "v2 lids");
+    }
+    float[] extreme = [-0.25f, 1.25f, 0, 1.25f, -0.25f, 0];
+    Check(nonlinear.Process(extreme) && extreme[0] == 0 && extreme[1] == 1 &&
+          extreme[3] == 1 && extreme[4] == 0, "v2 final clipping");
+    Check(rx.Receive(packet) == 24, "v2 extreme packet");
+}
 Environment.SetEnvironmentVariable(file, null);
 using var streamOnly = DcsCalibration.FromEnvironment()!;
 values = (float[])original.Clone();
 Check(streamOnly.Process(values) && original.AsSpan().SequenceEqual(values), "stream only");
 Check(rx.Receive(packet) == 24, "stream without a profile");
-Console.WriteLine("Passed schema, affine correction, raw loopback, invalid input and opt-in checks.");
+Console.WriteLine("Passed schema, affine and quadratic correction, winks, raw loopback, invalid input and opt-in checks.");
 CS
 dotnet run -c Release --property:NuGetAudit=false --disable-build-servers

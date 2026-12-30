@@ -32,7 +32,7 @@
          TryDisposeObject(ImageConverter);
 --- /dev/null
 +++ b/src/Baballonia/Services/Inference/DcsCalibration.cs
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,122 @@
 +using System;
 +using System.Buffers.Binary;
 +using System.IO;
@@ -87,24 +87,42 @@
 +                RespectNullableAnnotations = true,
 +                RespectRequiredConstructorParameters = true
 +            });
-+            if (profile is not { Version: 1, Eyes.Length: 2 }) throw new JsonException();
++            if (profile is not { Version: 1 or 2, Eyes.Length: 2 }) throw new JsonException();
 +            foreach (var eye in profile.Eyes)
-+                if (eye == null || !Valid(eye.X, 1) || !Valid(eye.Y, 2))
++                if (eye == null || !Valid(eye.X, 1, profile.Version) || !Valid(eye.Y, 2, profile.Version))
 +                    throw new JsonException();
 +            return profile.Eyes;
 +        }
 +        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException or ArgumentException)
 +        {
-+            throw new InvalidDataException("Cannot use BABALLONIA_DCS_CALIBRATION_FILE. Check the path, version 1 schema and coefficient limits.");
++            throw new InvalidDataException("Cannot use BABALLONIA_DCS_CALIBRATION_FILE. Check the path, version 1 or 2 schema and coefficient limits.");
 +        }
 +    }
 +
-+    private static bool Valid(double[] row, int primary) =>
-+        row is { Length: 3 } && Math.Abs(row[0]) <= 8 &&
-+        row[primary] is >= 0.65 and <= 1.35 && Math.Abs(row[3 - primary]) <= 0.3;
++    private static bool Valid(double[] row, int primary, int version)
++    {
++        if (row == null || row.Length != (version == 1 ? 3 : 6)) return false;
++        foreach (double term in row)
++            if (!double.IsFinite(term)) return false;
++        if (Math.Abs(row[0]) > 8 || row[primary] is < 0.65 or > 1.35 ||
++            Math.Abs(row[3 - primary]) > 0.3) return false;
++        if (version == 1) return true;
++        double d = Math.Abs(row[3]), e = Math.Abs(row[4]), f = Math.Abs(row[5]);
++        return d <= 6 && e <= 6 && f <= 6 && d + e + f <= 8;
++    }
 +
-+    private static float Apply(double[] row, double x, double y) =>
-+        (float)Math.Clamp(0.5 + (row[0] + row[1] * x + row[2] * y) / 90, 0, 1);
++    private static float Apply(double[] row, double x, double y)
++    {
++        double angle = row[0] + row[1] * x + row[2] * y;
++        if (row.Length == 6)
++        {
++            // Bound curvature outside the calibrated field, preserving linear motion.
++            double u = Math.Clamp(x / 20, -1, 1);
++            double v = Math.Clamp(y / 20, -1, 1);
++            angle += row[3] * u * u + row[4] * u * v + row[5] * v * v;
++        }
++        return (float)Math.Clamp(0.5 + angle / 90, 0, 1);
++    }
 +
 +    public bool Process(float[] raw)
 +    {
