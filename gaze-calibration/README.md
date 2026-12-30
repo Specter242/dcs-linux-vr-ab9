@@ -1,5 +1,55 @@
 # Beyond 2e fixation check
 
+## Personalized wink and gaze training
+
+Use `dcs-gaze-session --personalize --camera fast --passes 2` with DCS and
+SteamVR closed and both Lighthouse stations green. Allow about three minutes
+after tracking starts. Keep the headset seated the same way for both passes.
+
+1. Follow the white dot with both eyes for 37 targets. Blink normally.
+2. When prompted, close the named eye and keep looking at the center dot.
+   Open both when prompted. The four prompts repeat once, for eight cues
+   per pass. Hold each pose until the instruction changes.
+3. Keep the headset in place for the second pass. Training runs automatically
+   after capture. No controller input is needed.
+
+This mode uses a temporary copy of the selected four-frame Baballonia model
+with an additional 106 features per eye appended to its output. The isolated
+tracker sends these features with their corresponding raw predictions. Only
+the six predictions are forwarded to the usual tracker logic. The collector
+saves settled grid features and raw cue scores in private `training.json`
+files in the run directory. These are personal data. No camera images are
+saved or sent off the machine. The training option and diagnostic flag are
+mutually exclusive.
+
+The Rust closure check estimates separate close and reopen thresholds in
+model order. It uses the first prompt cycle and open-grid readings, then
+checks individual frames of the second cycle, including the opposite wink.
+Each pass writes `report.json` and only a successful check writes
+`lid-candidate.json`. Check the channel mapping and consistency of both
+passes before testing a profile. A private tracker trial can use
+`BABALLONIA_DCS_WINK_GUARD=1` with `BABALLONIA_DCS_LID_FILE` set to the
+absolute path of the accepted profile. With the file unset the guard uses
+its original fixed thresholds.
+
+The local trainer fits separate final gaze weights and biases for each eye.
+It keeps the convolutional features and eyelid outputs unchanged. Ridge
+regression fits the change from the existing logits, giving each of the first
+25 targets equal weight. It evaluates 12 held-out targets, then all 37 of the
+second pass when requested. The second pass never contributes gaze training
+data. The trainer checks each eye and the combined estimate, center movement,
+and within-target scatter. `gaze-report.json` records these checks in degrees.
+Only passing runs produce `gaze-candidate.onnx`. The two candidate types are
+independent and neither activates automatically. Verify a new model in an
+isolated tracker without stacking a previous gaze correction on top.
+
+The optional `legacy` command uses a chronological split of an old
+`gaze.bin` recording, leaving three frames between sets. The original
+model may already have used the entire recording. Its output is for
+offline checks only.
+
+## Original geometric check
+
 Run `dcs-gaze-session --camera fast --passes 2` on Specdesk with the Beyond seated normally, both
 Lighthouse stations green and DCS and SteamVR closed. Keep your head steady,
 look at the small white center of the ring with both eyes and follow it as
@@ -147,4 +197,19 @@ install -Dm644 "$BABALLONIA/src/Baballonia/bin/Release/net10.0/Baballonia.dll" \
 install -Dm755 gaze-calibration/target/release/dcs-gaze-calibrate "$HOME/.local/bin/dcs-gaze-calibrate"
 install -Dm755 gaze-calibration/run-calibration "$HOME/.local/bin/dcs-gaze-session"
 dcs-gaze-session --check
+```
+
+For personalization, install the local trainer alongside the adapter and
+run its offline tests with a compatible personal ONNX model. Use the
+project's offload queue for builds, tests and offline training. The session
+launcher already queues itself.
+
+```sh
+dest="$HOME/.local/share/dcs-linux/eye-tracking/calibration"
+uv venv --python 3.12 "$dest/fit-env"
+uv pip install --python "$dest/fit-env/bin/python" numpy==2.6.0 onnx==1.24.0 onnxruntime==1.32.0 pillow==13.0.0
+install -m644 gaze-calibration/{legacy_data,train_gaze}.py "$dest/"
+dcs-gaze-session --check --personalize
+export DCS_TEST_MODEL="$(jq -r .EyeHome_EyeModel ~/.config/ProjectBabble/ApplicationData/LocalSettings.json)"
+(cd gaze-calibration && "$dest/fit-env/bin/python" -m unittest test_training)
 ```

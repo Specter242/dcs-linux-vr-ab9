@@ -39,6 +39,7 @@ static void Check(bool ok, string name)
 static bool Near(float raw, double degrees) => Math.Abs((raw - 0.5) * 90 - degrees) < 0.0001;
 const string stream = "BABALLONIA_DCS_CALIBRATION_STREAM";
 const string file = "BABALLONIA_DCS_CALIBRATION_FILE";
+Environment.SetEnvironmentVariable("DCS_GAZE_TRAINING", null);
 Environment.SetEnvironmentVariable(stream, null);
 Environment.SetEnvironmentVariable(file, null);
 Check(DcsCalibration.FromEnvironment() == null, "opt-in");
@@ -130,6 +131,19 @@ using var streamOnly = DcsCalibration.FromEnvironment()!;
 values = (float[])original.Clone();
 Check(streamOnly.Process(values) && original.AsSpan().SequenceEqual(values), "stream only");
 Check(rx.Receive(packet) == 24, "stream without a profile");
+float[] features = new float[218];
+original.CopyTo(features, 0);
+features[217] = 5.5f;
+Check(!streamOnly.Process(features), "feature stream requires training mode");
+Environment.SetEnvironmentVariable("DCS_GAZE_TRAINING", "1");
+using var training = DcsCalibration.FromEnvironment()!;
+Check(training.Training && !training.Process(original), "training packet length");
+Check(training.Process(features), "feature stream");
+byte[] capture = new byte[873];
+Check(rx.Receive(capture) == 872 && BinaryPrimitives.ReadSingleLittleEndian(capture.AsSpan(868)) == 5.5f,
+      "features and labels share a single datagram");
+features[217] = float.NaN;
+Check(!training.Process(features), "nonfinite features");
 Console.WriteLine("Passed schema, affine and quadratic correction, winks, raw loopback, invalid input and opt-in checks.");
 CS
 dotnet run -c Release --property:NuGetAudit=false --disable-build-servers

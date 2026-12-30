@@ -49,6 +49,11 @@
 !/gaze-calibration/src/main.rs
 !/gaze-calibration/src/fit.rs
 !/gaze-calibration/src/wink.rs
+!/gaze-calibration/src/lids.rs
+!/gaze-calibration/src/training.rs
+!/gaze-calibration/legacy_data.py
+!/gaze-calibration/train_gaze.py
+!/gaze-calibration/test_training.py
 !/gaze-calibration/src/xr.rs
 !/gaze-calibration/run-calibration
 !/gaze-calibration/README.md

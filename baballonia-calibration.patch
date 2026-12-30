@@ -8,7 +8,7 @@
      private readonly WinkGuard? _winkGuard =
          Environment.GetEnvironmentVariable("BABALLONIA_DCS_WINK_GUARD") == "1" ? new WinkGuard() : null;
 
-@@ -101,6 +102,13 @@
+@@ -101,6 +102,15 @@
              return StopAt("null-inference-result");
          }
 
@@ -18,11 +18,13 @@
 +            collected.Dispose();
 +            return StopAt("invalid-calibration-sample");
 +        }
++        if (_calibration is { Training: true })
++            inferenceResult = inferenceResult[..6];
 +
          if (_winkGuard != null && !_winkGuard.Prepare(inferenceResult))
          {
              frame.Dispose();
-@@ -182,6 +190,7 @@
+@@ -182,6 +192,7 @@
 
      public void Dispose()
      {
@@ -32,7 +34,7 @@
          TryDisposeObject(ImageConverter);
 --- /dev/null
 +++ b/src/Baballonia/Services/Inference/DcsCalibration.cs
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,127 @@
 +using System;
 +using System.Buffers.Binary;
 +using System.IO;
@@ -51,6 +53,7 @@
 +    private sealed record Profile(int Version, Eye[] Eyes);
 +    private readonly Eye[]? _eyes;
 +    private readonly Socket? _stream;
++    public bool Training { get; }
 +    private static readonly IPEndPoint Destination = new(IPAddress.Loopback, 19021);
 +
 +    public static DcsCalibration? FromEnvironment()
@@ -62,6 +65,8 @@
 +
 +    private DcsCalibration(string? file, bool stream)
 +    {
++        Training = stream && file == null &&
++            Environment.GetEnvironmentVariable("DCS_GAZE_TRAINING") == "1";
 +        if (file != null) _eyes = Load(file);
 +        if (stream)
 +        {
@@ -126,13 +131,15 @@
 +
 +    public bool Process(float[] raw)
 +    {
-+        if (raw.Length != 6) return false;
-+        foreach (float value in raw)
-+            if (!float.IsFinite(value) || value < -0.25f || value > 1.25f) return false;
++        // The temporary training graph appends two 106-float feature vectors.
++        if (raw.Length != (Training ? 218 : 6)) return false;
++        for (int i = 0; i < raw.Length; i++)
++            if (!float.IsFinite(raw[i]) || (i < 6 && (raw[i] < -0.25f || raw[i] > 1.25f)))
++                return false;
 +
 +        if (_stream != null)
 +        {
-+            Span<byte> packet = stackalloc byte[24];
++            Span<byte> packet = stackalloc byte[raw.Length * 4];
 +            for (int i = 0; i < raw.Length; i++)
 +                BinaryPrimitives.WriteSingleLittleEndian(packet[(i * 4)..], raw[i]);
 +            // Calibration is best-effort. Never stall inference for a slow or absent listener.
