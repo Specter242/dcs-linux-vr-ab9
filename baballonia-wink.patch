@@ -31,19 +31,64 @@
          ProcessExpressions(ref inferenceResult);
 --- /dev/null
 +++ b/src/Baballonia/Services/Inference/WinkGuard.cs
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,92 @@
++using System;
++using System.IO;
++using System.Text.Json;
++using System.Text.Json.Serialization;
++
 +namespace Baballonia.Services.Inference;
 +
 +// Project the single visible gaze into both slots before the tracker blends them.
 +// Indices refer to model triples, so physical camera order is immaterial.
 +internal sealed class WinkGuard
 +{
++    private sealed record Profile(int Version, int LeftChannel, double[] Close, double[] Reopen);
++    private readonly float[] _close = [0.65f, 0.65f];
++    private readonly float[] _reopen = [0.35f, 0.35f];
 +    private bool _firstClosed;
 +    private bool _secondClosed;
 +
++    // The pipeline creates a guard only when BABALLONIA_DCS_WINK_GUARD=1.
++    // Read thresholds once, before frames arrive. LeftChannel documents the
++    // wiring observed during training. Both arrays already use model order.
++    public WinkGuard()
++    {
++        string? file = Environment.GetEnvironmentVariable("BABALLONIA_DCS_LID_FILE");
++        if (file == null) return;
++        try
++        {
++            using var input = File.OpenRead(file);
++            if (input.Length > 16384) throw new JsonException();
++            var profile = JsonSerializer.Deserialize<Profile>(input, new JsonSerializerOptions
++            {
++                PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
++                UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
++                AllowDuplicateProperties = false,
++                RespectNullableAnnotations = true,
++                RespectRequiredConstructorParameters = true
++            });
++            if (profile is not { Version: 1, LeftChannel: 1 or 2, Close.Length: 2, Reopen.Length: 2 })
++                throw new JsonException();
++            for (int i = 0; i < 2; i++)
++            {
++                double close = profile.Close[i], reopen = profile.Reopen[i];
++                if (!double.IsFinite(close) || !double.IsFinite(reopen) ||
++                    reopen < 0.08 || close > 0.90 || close < reopen + 0.03)
++                    throw new JsonException();
++                _close[i] = (float)close;
++                _reopen[i] = (float)reopen;
++            }
++        }
++        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException or ArgumentException)
++        {
++            throw new InvalidDataException("Cannot use BABALLONIA_DCS_LID_FILE. Check the path and version 1 lid profile.");
++        }
++    }
++
 +    // Input is closure, where 1 means shut. Hysteresis avoids chatter mid-blink.
-+    private static bool Closed(float lid, bool previous) =>
-+        lid >= 0.65f || (previous && lid > 0.35f);
++    private bool Closed(int slot, float lid, bool previous) =>
++        lid >= _close[slot] || (previous && lid > _reopen[slot]);
 +
 +    public bool Prepare(float[] raw)
 +    {
@@ -51,8 +96,8 @@
 +        foreach (float value in raw)
 +            if (!float.IsFinite(value)) return false;
 +
-+        _firstClosed = Closed(raw[2], _firstClosed);
-+        _secondClosed = Closed(raw[5], _secondClosed);
++        _firstClosed = Closed(0, raw[2], _firstClosed);
++        _secondClosed = Closed(1, raw[5], _secondClosed);
 +        if (_firstClosed && _secondClosed) return false;
 +
 +        // Keep spurious angles out of the smoothing history during a wink.
