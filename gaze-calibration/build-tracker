@@ -1,0 +1,32 @@
+#!/bin/bash
+# Build from the September DCS source checkout without modifying it.
+set -euo pipefail
+[[ ${OFFLOAD_HOST:-} == local ]] || { echo "Run through offload run --light" >&2; exit 1; }
+root=$(dirname "$(dirname "$(realpath "$0")")")
+src=$(realpath "${1:?Provide Baballonia checkout}")
+dest=$(realpath -m "${2:?Provide output directory}")
+mkdir -p "$dest" "$HOME/.cache/agent-scratch"
+scratch=$(mktemp -d "$HOME/.cache/agent-scratch/dcs-refit.XXXXXXXX")
+trap 'rm -rf -- "${scratch:?}"' EXIT
+cd "$scratch"
+git -C "$src" archive HEAD Directory.Build.props src/Baballonia src/Baballonia.SDK \
+    src/Baballonia.IPCameraCapture src/Baballonia.FastCorruptionDetector | tar -xf -
+mkdir -p src/HyperText.Avalonia
+git -C "$src/src/HyperText.Avalonia" archive HEAD | tar -C src/HyperText.Avalonia -xf -
+cp -a "$src/src/Baballonia/Firmware/." src/Baballonia/Firmware/
+for patch in wink calibration fast; do git apply "$root/baballonia-$patch.patch"; done
+sed -i 's/netstandard2.0;net8.0;net9.0;net10.0/net10.0/g' src/HyperText.Avalonia/HyperText.Avalonia/HyperText.Avalonia.csproj
+echo '{"sdk":{"version":"10.0.100","rollForward":"latestFeature"}}' > global.json
+unset BABALLONIA_DCS_LID_FILE BABALLONIA_DCS_RECENTER
+"$root/test_wink_guard.sh" "$scratch"
+"$root/test_calibration_adapter.sh" "$scratch"
+"$root/test_baballonia_fast.sh" "$scratch" "$HOME/.local/share/dcs-linux/eye-tracking/baballonia-20260929"
+for module in Baballonia Baballonia.IPCameraCapture; do
+    dotnet build "src/$module/$module.csproj" -c Release --source "$HOME/.nuget/packages" \
+        -p:NuGetAudit=false --disable-build-servers -m:2 >"$dest/$module.log" 2>&1 ||
+        { tail -20 "$dest/$module.log"; exit 1; }
+done
+for module in Baballonia Baballonia.IPCameraCapture; do
+    install -m644 "src/$module/bin/Release/net10.0/$module.dll" "$dest/"
+    sha256sum "$dest/$module.dll"
+done

@@ -23,6 +23,9 @@ ROOT = HOME / ".local/share/dcs-linux/eye-tracking"
 TRACKER = ROOT / "baballonia-20260929"
 CAMERAS = {"fast": ROOT / "bin/go-bsb-cams-dcs", "stock": ROOT / "bin/go-bsb-cams"}
 DLL = ROOT / "calibration/Baballonia.dll"
+FAST = ROOT / "calibration/fast"
+CAM_MODULE = "Baballonia.IPCameraCapture.dll"
+QUICK = ROOT / "calibration/quick.py"
 PYTHON = ROOT / "calibration/fit-env/bin/python"
 TRAINER = ROOT / "calibration/train_gaze.py"
 RESEAT = ROOT / "calibration/reseat.py"
@@ -107,12 +110,36 @@ def train_command(action, model, run):
            env=dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1"))
 
 
-def acquire(run, camera, passes, personalize):
+def quick_inputs(series, placement, camera):
+    candidates = series / "candidates.json"
+    cfg = json.loads(candidates.read_text())
+    if (cfg.get("version") != 1 or cfg.get("diagnostic_only") is not True
+            or cfg.get("source_sha256") != digest(model_path())
+            or cfg.get("camera_sha256") != digest(CAMERAS[camera])):
+        raise SystemExit("Comparison weights do not match this source model and camera")
+    # A completed earlier placement is immutable. Retries after interruption
+    # use a new run directory and cannot silently overwrite previous captures.
+    if (series / f"placement-{placement}.json").exists():
+        raise SystemExit("This placement has already been recorded")
+    expected = {"candidates": digest(candidates), "tracker": digest(FAST / DLL.name),
+                "capture": digest(FAST / CAM_MODULE), "program": digest(PROGRAM),
+                "probe": digest(TRAINER), "scorer": digest(QUICK)}
+    previous = []
+    for n in range(1, placement):
+        record = json.loads((series / f"placement-{n}.json").read_text())
+        folder = Path(record["result"])
+        if record["versions"] != expected or record["sha256"] != digest(folder / "training.json"):
+            raise SystemExit("Refit data or test software changed between placements")
+        previous.append(folder)
+    return candidates, expected, previous
+
+
+def acquire(run, camera, passes, personalize, placement):
     # This stage runs in a private network namespace. Keep all tracker writes
     # and UI separate from the user's real settings and desktop.
     env = dict(os.environ, BABALLONIA_DCS_CALIBRATION_STREAM="1")
     for key in ["WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "BABALLONIA_DCS_CALIBRATION_FILE",
-                "BABALLONIA_DCS_WINK_GUARD", "BABALLONIA_GAZE_STATUS_FILE"]:
+                "BABALLONIA_DCS_WINK_GUARD", "BABALLONIA_GAZE_STATUS_FILE", "BABALLONIA_DCS_RECENTER"]:
         env.pop(key, None)
     model = model_path()
     if personalize and model != run / "probe.onnx":
@@ -123,7 +150,9 @@ def acquire(run, camera, passes, personalize):
         "personalize": personalize,
         "model": model.name, "model_sha256": digest(model),
         "camera": camera, "camera_sha256": digest(binary),
-        "tracker_sha256": digest(DLL), "passes": passes, "model_verified": False,
+        "tracker_sha256": digest(TRACKER / DLL.name),
+        "capture_sha256": digest(TRACKER / "Modules" / CAM_MODULE),
+        "placement": placement, "passes": passes, "model_verified": False,
         "calibrator_sha256": digest(PROGRAM),
         "diagnostic_only": os.environ.get("DCS_GAZE_DIAGNOSTIC") == "1",
     }
@@ -149,7 +178,7 @@ def acquire(run, camera, passes, personalize):
 
                 def received():
                     try:
-                        size = 872 if personalize else 24
+                        size = 888 if placement else (872 if personalize else 24)
                         if len(probe.recv(size + 1)) != size:
                             return False
                         messages = tracker_log.read_text(errors="replace")
@@ -168,11 +197,14 @@ def acquire(run, camera, passes, personalize):
             for number in range(1, passes + 1):
                 print(f"Fixation pass {number} of {passes}", flush=True)
                 output = "result" if number == 1 else f"result-{number}"
-                if sp.run([PROGRAM, run / output], timeout=260).returncode:
+                capture_env = os.environ.copy()
+                if personalize and number < passes:
+                    capture_env["DCS_GAZE_SKIP_WINKS"] = "1"
+                if sp.run([PROGRAM, run / output], env=capture_env, timeout=260).returncode:
                     raise SystemExit(f"Fixation pass {number} stopped. Check {run / output} for a report.")
 
 
-def session(options, personalize, verify_fit, camera):
+def session(options, personalize, verify_fit, camera, series, placement):
     if os.environ.get("OFFLOAD_HOST") != "local" or socket.gethostname().lower() != "specdesk":
         raise SystemExit("Requires a local Specdesk GPU grant")
     if (RUNTIME / "monado_comp_ipc").exists() or sp.run([
@@ -183,6 +215,11 @@ def session(options, personalize, verify_fit, camera):
     run = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=STATE))
     print(f"Calibration run: {run}", flush=True)
     source = model_path()
+    if placement:
+        candidates, versions, previous = quick_inputs(series, placement, camera)
+        shutil.copyfile(candidates, run / "candidates.json")
+        if digest(run / "candidates.json") != versions["candidates"]:
+            raise SystemExit("Comparison weights changed during launch")
     if verify_fit:
         # Freeze a private copy before presenting the first target. Never
         # update these weights from the session scored below.
@@ -190,7 +227,7 @@ def session(options, personalize, verify_fit, camera):
         check_fit(run / "frozen.json", camera)
     if personalize:
         os.environ["DCS_GAZE_SOURCE_SHA256"] = digest(source)
-        train_command("probe", source, run)
+        train_command("probe-quick" if placement else "probe", source, run)
     os.environ["XR_RUNTIME_JSON"] = str(MONADO)
     env = dict(os.environ, XRT_NO_STDIN="1", STEAMVR_LH_ENABLE="true", LH_DRIVER="steamvr",
                LH_DISCOVER_WAIT_MS="5000", XRT_COMPOSITOR_SCALE_PERCENTAGE="100",
@@ -207,10 +244,13 @@ def session(options, personalize, verify_fit, camera):
                 config = json.loads(settings.read_text())
                 config["EyeHome_EyeModel"] = str(run / "probe.onnx")
                 settings.write_text(json.dumps(config))
+            overlay = ["--ro-bind", FAST / DLL.name if placement else DLL, TRACKER / DLL.name]
+            if placement:
+                overlay.extend(["--ro-bind", FAST / CAM_MODULE, TRACKER / "Modules" / CAM_MODULE])
             cmd = ["bwrap", "--die-with-parent", "--unshare-net", "--bind", "/", "/",
                    "--dev-bind", "/dev", "/dev", "--tmpfs", "/tmp",
                    "--unshare-pid", "--proc", "/proc",
-                   "--bind", temp, CONFIG, "--ro-bind", DLL, TRACKER / "Baballonia.dll",
+                   "--bind", temp, CONFIG, *overlay,
                    "--", sys.executable, HERE, "--acquire", run, *options]
             with child(cmd) as box:
                 if box.wait(timeout=590):
@@ -218,7 +258,18 @@ def session(options, personalize, verify_fit, camera):
 
     if personalize:
         (run / "probe.onnx").unlink()
-        if verify_fit:
+        if placement:
+            result = run / "result"
+            sp.run([PYTHON, QUICK, "score", source, run / "candidates.json", *previous, result,
+                    "--output", run / "quick-report.json"], check=True, timeout=60,
+                   env=dict(os.environ, OPENBLAS_NUM_THREADS="1"))
+            if quick_inputs(series, placement, camera)[1:] != (versions, previous):
+                raise SystemExit("Comparison inputs changed during capture")
+            record = dict(result=str(result), sha256=digest(result / "training.json"), versions=versions)
+            with (series / f"placement-{placement}.json").open("x") as f:
+                json.dump(record, f)
+            print(f"Placement {placement}/3 complete. Report in {run / 'quick-report.json'}")
+        elif verify_fit:
             sp.run([PYTHON, RESEAT, source, run, "--verify", run / "frozen.json"],
                    check=True, timeout=60, env=dict(os.environ, OPENBLAS_NUM_THREADS="1"))
         else:
@@ -249,13 +300,29 @@ def main():
                         help="capture private gaze features and learn wink thresholds")
     parser.add_argument("--verify-fit", type=Path, metavar="FROZEN_JSON",
                         help="score frozen gaze weights on a fresh headset placement")
+    parser.add_argument("--series", type=Path, help="private directory containing candidates.json")
+    parser.add_argument("--placement", type=int, choices=[1, 2, 3], help="one short refit check")
     args = parser.parse_args()
+    for name in ("DCS_GAZE_RESEAT", "DCS_GAZE_SKIP_WINKS"):
+        os.environ.pop(name, None)
+    if bool(args.series) != bool(args.placement):
+        parser.error("Use --series together with --placement")
+    if args.placement:
+        if args.verify_fit or args.passes != 1:
+            parser.error("Record only one short placement at a time")
+        args.series = args.series.resolve()
+        args.personalize = True
+        os.environ["DCS_GAZE_RESEAT"] = str(args.placement)
+        if not args.acquire:
+            quick_inputs(args.series, args.placement, args.camera)
     if args.verify_fit:
         args.personalize = True
         args.verify_fit = args.verify_fit.resolve()
         check_fit(args.verify_fit, args.camera)
     check(args.camera)
     options = ["--camera", args.camera, "--passes", str(args.passes)]
+    if args.placement:
+        options.extend(["--series", str(args.series), "--placement", str(args.placement)])
     os.environ.pop("DCS_GAZE_TRAINING", None)
     if args.personalize:
         if not PYTHON.is_file() or not TRAINER.is_file():
@@ -269,9 +336,9 @@ def main():
     elif args.acquire:
         if os.environ.get("OFFLOAD_HOST") != "local":
             raise SystemExit("No active local grant")
-        acquire(args.acquire, args.camera, args.passes, args.personalize)
+        acquire(args.acquire, args.camera, args.passes, args.personalize, args.placement)
     elif args.granted:
-        session(options, args.personalize, args.verify_fit, args.camera)
+        session(options, args.personalize, args.verify_fit, args.camera, args.series, args.placement)
     else:
         if args.verify_fit:
             options.extend(["--verify-fit", str(args.verify_fit)])
