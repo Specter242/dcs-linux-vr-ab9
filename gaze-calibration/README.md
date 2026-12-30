@@ -59,12 +59,28 @@ output cannot pass the directional check by staying at the center.
   wink uses relative movement of the open eye. Reopening limits abrupt jumps.
   The recovery signal lowers confidence and pauses slow drift updates while
   readings resemble the post-wink examples, for at most 25 seconds.
+* A separate recovery check compares the current lid readings and vertical
+  disagreement with the headset fit before a sustained wink. It requires
+  at least 300 ms of open-eye history and 300 ms of one-eye closure. When
+  one lid stays more closed and the pitch estimates diverge, the tracker
+  reduces that eye's weight and adjusts its pitch by up to six degrees.
+  It makes no horizontal offset correction. If both lids shift together
+  the reference becomes unreliable and the adjustment backs off. The effect
+  fades between 30 and 45 seconds after the last sustained wink. A stream
+  gap over 200 ms clears the history.
+* Each scored interval reports the unaligned per-eye errors and the median
+  pitch adjustments in right, left order. Positive recovery preference
+  favors the right eye, negative favors the left. The median right weight
+  includes the ordinary error forecast and closure handling. Compare these
+  with the combined result to distinguish alignment from a change in the
+  underlying predictions.
 * Only this diagnostic fit includes the shifted earlier pass at half weight.
   The ordinary training gates are unchanged. In `development.json`, each
   gaze holdout excludes one placement from both gaze and error training.
-  The wink classifier has seen the third placement. No second independent
-  wink recording was available when selecting the algorithm. Replaying
-  the training recovery cannot establish that correction generalizes.
+  The wink classifier has seen the third placement. The first subsequent
+  adaptive recording informed the recovery rules. Use a new headset fit
+  to check whether those rules generalize. A replay of either recording
+  is a development check.
 * The report compares angular estimates before display rendering. It cannot
   establish gaze-to-photon latency, frame rate or multiplayer integrity.
   No score promotes a profile automatically.

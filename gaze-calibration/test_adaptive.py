@@ -69,6 +69,11 @@ class Adaptive(unittest.TestCase):
             self.assertFalse(report["accepted"])
             self.assertEqual(report["live"]["post"]["errors_deg"]["adaptive"], [0.,0.,0.])
             self.assertEqual(len(report["live"]["recovery"]["two_second_windows"]), 10)
+            last = report["live"]["recovery"]["two_second_windows"][-1]
+            self.assertEqual(last["unaligned_error_deg"], [0., 0.])
+            self.assertEqual(last["median_right_weight"], .5)
+            self.assertEqual(last["median_recovery_preference"], 0.)
+            self.assertEqual(last["median_recovery_pitch_deg"], [0., 0.])
             self.assertTrue(report["with_recenter"]["center_applied"])
             self.assertFalse(report["live"]["center_applied"])
             rows[-1]["estimate"]["xy"][0] = 10

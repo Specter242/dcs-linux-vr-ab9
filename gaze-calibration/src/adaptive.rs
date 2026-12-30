@@ -8,6 +8,8 @@ use std::collections::VecDeque;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
+mod recovery;
+
 const N: usize = 222;
 const HOLD_MS: u64 = 120;
 const GAP_MS: u64 = 200;
@@ -75,6 +77,7 @@ struct History {
     last: Option<Point>,
     reference: Option<(Pair, Point)>,
     relative: Point,
+    recovery: recovery::Recovery,
     recent: VecDeque<(u64, Point)>,
 }
 
@@ -232,6 +235,9 @@ impl Tracker {
         let recovery_age = h.reopened.map(|t| ms - t);
         let recovering =
             recovery_age.is_some_and(|age| age < 180 || (age <= 25000 && strength >= 0.5));
+        let adjustment = h
+            .recovery
+            .update(ms, dt, h.closed, [f[2].into(), f[5].into()], eyes);
         let confidence: Point = std::array::from_fn(|i| {
             if h.closed[i] {
                 0.
@@ -239,7 +245,12 @@ impl Tracker {
                 // The two eyes can agree on a large post-wink error.
                 // Confidence is a relative score, never a probability.
                 let reliability = if recovering || closing { 0.25 } else { 1. };
-                reliability / (1. + (error[i] / 3.).powi(2))
+                let penalty = if i == 0 {
+                    -adjustment.preference
+                } else {
+                    adjustment.preference
+                };
+                reliability * (1. - 0.85 * penalty.max(0.)) / (1. + (error[i] / 3.).powi(2))
             }
         });
         let weight = match h.closed {
@@ -250,13 +261,18 @@ impl Tracker {
         };
         // Estimate only slow *relative* misalignment between eyes. Common
         // motion passes through immediately. Keep vergence out of the yaw axis.
+        let unaligned = eyes;
         if !closing && !recovering {
             let diff = (eyes[0][1] - eyes[1][1]).clamp(-6., 6.);
             h.relative[1] += (diff - h.relative[1]) * (1. - (-(dt as f64) / 600.).exp());
             // Adjust only the less reliable channel, without injecting
             // a discontinuity when the forecast ordering changes.
-            eyes[0][1] -= h.relative[1] * (1. - 2. * weight).max(0.);
-            eyes[1][1] += h.relative[1] * (2. * weight - 1.).max(0.);
+            let slow = h.relative[1] * (1. - adjustment.preference.abs());
+            eyes[0][1] -= slow * (1. - 2. * weight).max(0.);
+            eyes[1][1] += slow * (2. * weight - 1.).max(0.);
+        }
+        for (eye, shift) in eyes.iter_mut().zip(adjustment.pitch) {
+            eye[1] += shift;
         }
         let direct = mix(eyes[0], eyes[1], weight);
         let mut output = direct;
@@ -300,7 +316,8 @@ impl Tracker {
         }
         h.last = Some(output);
         Ok(
-            json!({"eyes":eyes,"xy":output,"confidence":confidence,"right_weight":weight,
+            json!({"eyes":eyes,"unaligned":unaligned,"recovery_preference":adjustment.preference,
+            "recovery_pitch":adjustment.pitch,"xy":output,"confidence":confidence,"right_weight":weight,
             "closed":h.closed,"held":held,"recovering":recovering,"anchored":self.anchored,
             "error":error,"wink":wink,"recovery_score":strength}),
         )
@@ -425,6 +442,98 @@ mod tests {
         let settled = t.step(300, &wink, false).unwrap();
         assert_eq!(settled["held"], false);
         assert!((settled["xy"][0].as_f64().unwrap() - 1.).abs() < 0.01);
+    }
+
+    fn after_closure(closure: Point, duration: u64) -> Tracker {
+        let mut t = Tracker::new(&test_model()).unwrap();
+        let mut f = sample(6.);
+        for ms in (0..1000).step_by(20) {
+            t.step(ms, &f, false).unwrap();
+        }
+        f[2] = closure[0] as f32;
+        f[5] = closure[1] as f32;
+        for ms in (1000..1000 + duration).step_by(20) {
+            t.step(ms, &f, false).unwrap();
+        }
+        t
+    }
+
+    #[test]
+    fn either_eye_can_recover_first_and_shared_motion_passes_through() {
+        for suspect in [0, 1] {
+            for pitch in [-5., 5.] {
+                let mut t = after_closure([0., 1.], 600);
+                let mut f = sample(6.);
+                f[3 * suspect] += pitch / 90.;
+                f[3 * suspect + 2] = 0.12;
+                for ms in (1600..3000).step_by(20) {
+                    t.step(ms, &f, false).unwrap();
+                }
+                let v = t.step(3000, &f, false).unwrap();
+                assert!(v["confidence"][suspect].as_f64() < v["confidence"][1 - suspect].as_f64());
+                assert!(v["unaligned"][suspect][1].as_f64().unwrap().abs() > 4.9);
+                assert!(v["xy"][1].as_f64().unwrap().abs() < 0.1);
+                assert_eq!(v["recovery_pitch"][1 - suspect], 0.);
+                assert_eq!(t.step(3000, &f, false).unwrap(), v);
+                f[0] += 0.1;
+                f[3] += 0.1;
+                f[1] -= 0.2;
+                f[4] -= 0.2;
+                let moved = t.step(3020, &f, false).unwrap();
+                assert!((moved["xy"][1].as_f64().unwrap() - 9.).abs() < 0.1);
+                assert!((moved["xy"][0].as_f64().unwrap() + 12.).abs() < 0.1);
+                let agreed = t.step(3040, &sample(6.), false).unwrap();
+                assert_eq!(agreed["recovery_preference"], 0.);
+                let reset = t.step(3241, &f, false).unwrap();
+                assert_eq!(reset["right_weight"], 0.5);
+                assert_eq!(reset["recovery_pitch"], json!([0., 0.]));
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_needs_sustained_wink_and_independent_evidence() {
+        for (closure, duration, lids, offset) in [
+            ([0., 1.], 120, [0., 0.1], 5.),
+            ([1., 1.], 600, [0., 0.1], 5.),
+            ([0., 1.], 600, [0., 0.], 5.),
+            ([1., 0.], 600, [0.1, 0.16], 5.),
+            ([0., 1.], 600, [0., 0.1], 0.),
+        ] {
+            let mut t = after_closure(closure, duration);
+            let mut f = sample(4.);
+            f[2] = lids[0];
+            f[5] = lids[1];
+            f[3] += offset / 90.;
+            f[1] += 0.05;
+            f[4] -= 0.05;
+            for ms in (1000 + duration..3000).step_by(20) {
+                let v = t.step(ms, &f, false).unwrap();
+                assert_eq!(v["right_weight"], 0.5);
+                assert_eq!(v["recovery_preference"], 0.);
+                assert_eq!(v["eyes"][0][0], v["unaligned"][0][0]);
+                assert_eq!(v["eyes"][1][0], v["unaligned"][1][0]);
+            }
+        }
+    }
+
+    #[test]
+    fn correction_expires_even_with_short_blinks() {
+        let mut t = after_closure([1., 0.], 600);
+        let mut f = sample(3.);
+        f[0] += 0.06;
+        f[2] = 0.1;
+        for ms in (1600..47000).step_by(100) {
+            f[2] = if ms == 30000 { 1. } else { 0.1 };
+            let v = t.step(ms, &f, false).unwrap();
+            let p = v["recovery_preference"].as_f64().unwrap();
+            match ms {
+                5000 => assert!(p < -0.9),
+                40000 => assert!((-0.6..-0.3).contains(&p)),
+                46800 => assert_eq!(p, 0.),
+                _ => {}
+            }
+        }
     }
 
     #[test]

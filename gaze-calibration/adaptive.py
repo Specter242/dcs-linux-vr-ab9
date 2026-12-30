@@ -79,6 +79,10 @@ def evaluate(data, rows, output):
     original = np.column_stack((yaw, pitch))
     xy = np.array([v["xy"] for v in output])
     per_eye = np.array([v["eyes"] for v in output])
+    unaligned = np.array([v["unaligned"] for v in output])
+    right_weight = np.array([v["right_weight"] for v in output])
+    pitch_shift = np.array([v["recovery_pitch"] for v in output])
+    preference = np.array([v["recovery_preference"] for v in output])
     closed = np.array([v["closed"] for v in output])
     held = np.array([v["held"] for v in output])
     recovered = np.array([v["recovering"] for v in output])
@@ -93,6 +97,10 @@ def evaluate(data, rows, output):
             return float(np.linalg.norm(np.median(x[idx], axis=0)-goal))
         return dict(target=goal, samples=len(idx), original=residual(original),
                     adaptive=residual(xy), right=residual(per_eye[:, 0]), left=residual(per_eye[:, 1]),
+                    unaligned_error_deg=[residual(unaligned[:, eye]) for eye in range(2)],
+                    median_right_weight=float(np.median(right_weight[idx])),
+                    median_recovery_preference=float(np.median(preference[idx])),
+                    median_recovery_pitch_deg=np.median(pitch_shift[idx], axis=0).tolist(),
                     estimate=np.median(xy[idx], axis=0).tolist(),
                     closed_fraction=closed[idx].mean(axis=0).tolist(),
                     held_fraction=float(held[idx].mean()),
@@ -183,7 +191,8 @@ def score(run, binary):
     g.require(all(r["estimate"] is not None for r in rows), "Missing live estimates")
     live = [r["estimate"] for r in rows]
     replayed = replay(binary, model, rows, False)
-    for key in ("xy", "eyes", "closed", "confidence", "held", "recovering"):
+    for key in ("xy", "eyes", "closed", "confidence", "held", "recovering", "right_weight",
+                "unaligned", "recovery_preference", "recovery_pitch"):
         np.testing.assert_allclose([v[key] for v in replayed], [v[key] for v in live], atol=1e-5)
     calibrated = [r for r in rows if not anchor(r) or r["scored"]]
     report = dict(diagnostic_only=True, accepted=False, model_sha256=g.sha(model),
