@@ -1,5 +1,48 @@
 # Beyond 2e fixation check
 
+## Short check across three headset placements
+
+Run these checks separately with the headset seated normally. Remove it and
+put it back on between runs. Follow the center of the ring with both eyes.
+The first two runs take about 19 seconds each once tracking is ready. The
+third takes about 63 seconds. Only the last run asks for winks. Hold each
+pose until the cue changes, then watch the center dot with both eyes for
+20 seconds after the prompts disappear. No game, stick or controller input
+is involved.
+
+Prepare the comparison **before** recording. Use a private directory for
+each series. Set `history` to the development session and `frozen` to the
+previously saved frozen JSON. This diagnostic can compare historical models
+that would fail current training checks. It cannot activate them.
+
+```sh
+dest="$HOME/.local/share/dcs-linux/eye-tracking/calibration"
+model="$(jq -r .EyeHome_EyeModel ~/.config/ProjectBabble/ApplicationData/LocalSettings.json)"
+series="$(mktemp -d "$HOME/.local/state/dcs-linux/calibration/quick-XXXXXXXX")"
+offload run --light --label 'DCS: freeze refit comparison' -- \
+  env OPENBLAS_NUM_THREADS=1 "$dest/fit-env/bin/python" "$dest/quick.py" prepare \
+  "$model" "$history" "$frozen" "$series/candidates.json"
+dcs-gaze-session --check --series "$series" --placement 1
+dcs-gaze-session --series "$series" --placement 1
+```
+
+Repeat the final command with placement 2, then 3, after each refit.
+The launcher checks the source model, camera, scoring code, tracker, previous
+recordings and comparison weights. Each pass runs the fast camera and both
+optimized tracker modules in a private network namespace. It saves numeric
+features and receipt times locally, including during wink onset and recovery.
+No images are retained. The four extra channels are squint and widen for the
+right eye, then the left eye. A single forward pass produces all 222 values.
+
+Each private `quick-report.json` includes all completed placements. The first
+center supplies the simulated offsets and never scores itself. Seven shuffled
+off-center targets and two center returns measure error and drift. Check
+rejected centers and missing targets before interpreting aggregate errors.
+Reported corrections outside the live acceptance bounds are hypothetical.
+The third report also checks how well lid, squint and widen predict the
+second wink cycle and whether they misclassify downward gaze. Receipt times
+cannot establish when focus appeared in the headset.
+
 ## Personalized wink and gaze training
 
 Use `dcs-gaze-session --personalize --camera fast --passes 2` with DCS and
@@ -7,11 +50,11 @@ SteamVR closed and both Lighthouse stations green. Allow about three minutes
 after tracking starts. Keep the headset seated the same way for both passes.
 
 1. Follow the white dot with both eyes for 37 targets. Blink normally.
-2. When prompted, close the named eye and keep looking at the center dot.
-   Open both when prompted. The four prompts repeat once, for eight cues
-   per pass. Hold each pose until the instruction changes.
-3. Keep the headset in place for the second pass. Training runs automatically
-   after capture. No controller input is needed.
+2. Keep the headset in place and follow the second grid. Winks wait until
+   the final grid ends to avoid carrying wink-related drift into training.
+3. Close the named eye and keep looking at the center dot. Open both when
+   prompted. The four prompts repeat once, for eight cues in total. Hold each
+   pose until the instruction changes. Training starts automatically.
 
 This mode uses a temporary copy of the selected four-frame Baballonia model
 with an additional 106 features per eye appended to its output. The isolated
@@ -25,13 +68,15 @@ mutually exclusive.
 The Rust closure check estimates separate close and reopen thresholds in
 model order. It uses the first prompt cycle and open-grid readings, then
 checks individual frames of the second cycle, including the opposite wink.
-Each pass writes `report.json` and only a successful check writes
-`lid-candidate.json`. Check the channel mapping and consistency of both
-passes before testing a profile. A private tracker trial can use
+Each pass writes `report.json`. Only the final pass checks winks and
+only a successful check writes `lid-candidate.json`. Check the channel
+mapping and consistency across sessions before testing a profile. A private tracker trial can use
 `BABALLONIA_DCS_WINK_GUARD=1` with `BABALLONIA_DCS_LID_FILE` set to the
 absolute path of the accepted profile. With the file unset the guard uses
 its original fixed thresholds.
 
+Training rejects recordings with more than 2° of raw center movement in
+either eye. This also applies to training across multiple placements.
 The local trainer fits separate final gaze weights and biases for each eye.
 It keeps the convolutional features and eyelid outputs unchanged. Ridge
 regression fits the change from the existing logits, giving each of the first
@@ -252,8 +297,22 @@ launcher already queues itself.
 dest="$HOME/.local/share/dcs-linux/eye-tracking/calibration"
 uv venv --python 3.12 "$dest/fit-env"
 uv pip install --python "$dest/fit-env/bin/python" numpy==2.6.0 onnx==1.24.0 onnxruntime==1.32.0 pillow==13.0.0
-install -m644 gaze-calibration/{legacy_data,train_gaze,stability,reseat}.py "$dest/"
+install -m644 gaze-calibration/{legacy_data,train_gaze,stability,reseat,quick}.py "$dest/"
 dcs-gaze-session --check --personalize
 export DCS_TEST_MODEL="$(jq -r .EyeHome_EyeModel ~/.config/ProjectBabble/ApplicationData/LocalSettings.json)"
-(cd gaze-calibration && "$dest/fit-env/bin/python" -m unittest test_training test_reseat test_stability)
+(cd gaze-calibration && "$dest/fit-env/bin/python" -m unittest discover)
 ```
+
+For the short refit and optional optimized flight, also build the fast
+modules from the unpatched September source checkout. The script uses a
+temporary source archive, the local NuGet cache and the installed runtime
+for its parity tests. It leaves the normal Baballonia installation alone.
+
+```sh
+offload run --light --label 'DCS: build test tracker' -- \
+  gaze-calibration/build-tracker "$BABALLONIA" "$dest/fast"
+install -m755 gaze-calibration/dcs-gaze-recenter dcs-panel-test dcs-vr-record "$HOME/.local/bin/"
+```
+
+The [cockpit comparison](../VR_PERFORMANCE.md#temporary-panel-comparison)
+uses the existing local DCS quality helper, launcher and recorder.

@@ -173,6 +173,44 @@ If only oblique labels are soft, test anisotropic filtering separately.
 This DCS build maps 16× to `anisotropy = 4`. The performance preset
 writes `8`, outside the menu range. Its effective filtering is unknown.
 
+## Temporary panel comparison
+
+Run `dcs-panel-test fsr --check` or `dcs-panel-test native --optimized --check`
+to verify the setup without starting VR. Each actual run queues itself and
+launches the 5 ms Apache runway test. Clear the AB9, click Fly, unpause if
+needed, then exit DCS normally after each flight. Use the same mission,
+headset fit and scan pattern. Compare the same printed labels straight on
+and at an angle. Record whether softness persists after gaze settles.
+
+1. Run `dcs-panel-test fsr` with the stock tracker for the control.
+2. Run `dcs-panel-test fsr --optimized` with the experimental tracker.
+   Compare gaze responsiveness and repeated frames before changing graphics.
+3. Run `dcs-panel-test native --optimized` with exactly the same tracker.
+   This disables DCS upscaling at the current QuadViews densities. Keep
+   the focus size, sharpening, TAA, textures and display resolution unchanged.
+   Repeat in reverse order before drawing conclusions.
+
+Both graphics modes use 16× anisotropic filtering. The wrapper backs up
+Saved Games options in the private panel run directory, restores its own
+settings on exit and preserves unrelated edits. A forced kill can bypass
+cleanup. Check the backup before restoring anything by hand. The normal
+quality preset is unchanged. The optional test launcher skips the stock
+eye helper for one process and uses temporary tracker settings. The fast
+build keeps the usual filter and CPU inference settings. It removes the
+sender polling delay, reuses image planes, writes normalized pixels directly
+to the input tensor and decodes only the bytes in each JPEG.
+
+During an optimized flight, `dcs-gaze-recenter` asks for two seconds of
+steady straight-ahead fixation with both eyes open. Use the same recenter
+procedure in both graphics runs. The tracker updates both eyes together
+before filtering. Rejection retains the previous correction. Each axis
+is limited to 8°, with at least 15 paired open samples, 60% coverage,
+no frame gap over 200 ms and a 3° limit on the 90th percentile radius.
+A successful correction lasts until the next successful request or exit.
+The wrapper never activates experimental weights or wink classification.
+None of these tools writes Eagle Dynamics installation files. Confirm
+multiplayer integrity in DCS before adopting any configuration.
+
 ## December 29 runway measurements
 
 **Keep 5 ms for now.** It averaged 74.62 fresh FPS with 43 repeated
