@@ -1,5 +1,74 @@
 # Beyond 2e fixation check
 
+## Adaptive validation after the three placements
+
+This experimental test runs the Rust predictor alongside the standalone
+OpenXR dot task. It uses only the current 222-value feature packet and past
+readings. The user sees the dot, and DCS receives no output. The launcher
+checks the model, camera, tracker, probe and calibrator hashes before starting.
+Keep the coefficients, features and reports private.
+
+Wear the headset normally and follow the dot with both eyes. After ten
+fixations, close and reopen each eye when prompted. After the last open
+prompt, **follow the dot again** as it moves right, down, left, up and back
+to center. Keep both eyes on the final dot until it disappears. The sequence
+takes about 72 seconds after tracking starts. Blink normally.
+
+Prepare with the same model and camera used for the three placements.
+Set `series` to the completed short series, `history` to the earlier
+two-pass session and `refit` to the subsequent one-pass recording. The
+third placement's final recovery must be a confirmed center fixation with
+both eyes open. This training recipe uses that confirmation as a label.
+These commands assume the installed optimized build described below.
+
+```sh
+dest="$HOME/.local/share/dcs-linux/eye-tracking/calibration"
+model="$(jq -r .EyeHome_EyeModel ~/.config/ProjectBabble/ApplicationData/LocalSettings.json)"
+trial="$(mktemp -d "$HOME/.local/state/dcs-linux/calibration/adaptive-check-XXXXXXXX")"
+offload run --light --label 'DCS: prepare adaptive validation' -- bash -ec '
+  [[ "$OFFLOAD_HOST" == local ]]
+  export OPENBLAS_NUM_THREADS=1
+  py="$1/fit-env/bin/python"
+  "$py" "$1/adaptive_fit.py" "$2" "$3" "$4" "$5" "$6/gaze.json"
+  "$py" "$1/wink_fit.py" "$3" "$6/wink.json"
+  "$py" "$1/adaptive.py" freeze "$6/gaze.json" "$6/wink.json" "$3" "$6" "$HOME/.local/bin/dcs-gaze-calibrate"
+' _ "$dest" "$model" "$series" "$history" "$refit" "$trial"
+dcs-gaze-session --check --adaptive-check "$trial/adaptive.json"
+```
+
+With a fresh headset fit, use
+`dcs-gaze-session --adaptive-check "$trial/adaptive.json"`.
+Each new pass uses fixed coefficients. The scorer runs the same Rust
+predictor again without prompt or target information and checks its outputs
+against the live estimates. Initial center subtraction is a separate replay
+experiment. Compare ordinary fixations, individual cues, directional targets
+and ten two-second recovery windows in `adaptive-report.json`. A stationary
+output cannot pass the directional check by staying at the center.
+
+### What the predictor learns
+
+* Each frame gets a per-eye correction from both eyes' features. A second
+  regression predicts the size of each eye's error using examples scored
+  outside their training session. These estimates set relative weights.
+  They are not calibrated probabilities. Slow vertical disagreement adjusts
+  the less reliable eye. Looking steadily at an instrument never triggers
+  automatic recentering.
+* The wink classifier learns from one prompt cycle. During closure the tracker
+  looks back for a stable point and holds it for up to 120 ms. If both eyes
+  briefly disappear, settling can extend to 300 ms from onset. A prolonged
+  wink uses relative movement of the open eye. Reopening limits abrupt jumps.
+  The recovery signal lowers confidence and pauses slow drift updates while
+  readings resemble the post-wink examples, for at most 25 seconds.
+* Only this diagnostic fit includes the shifted earlier pass at half weight.
+  The ordinary training gates are unchanged. In `development.json`, each
+  gaze holdout excludes one placement from both gaze and error training.
+  The wink classifier has seen the third placement. No second independent
+  wink recording was available when selecting the algorithm. Replaying
+  the training recovery cannot establish that correction generalizes.
+* The report compares angular estimates before display rendering. It cannot
+  establish gaze-to-photon latency, frame rate or multiplayer integrity.
+  No score promotes a profile automatically.
+
 ## Short check across three headset placements
 
 Run these checks separately with the headset seated normally. Remove it and
@@ -297,7 +366,7 @@ launcher already queues itself.
 dest="$HOME/.local/share/dcs-linux/eye-tracking/calibration"
 uv venv --python 3.12 "$dest/fit-env"
 uv pip install --python "$dest/fit-env/bin/python" numpy==2.6.0 onnx==1.24.0 onnxruntime==1.32.0 pillow==13.0.0
-install -m644 gaze-calibration/{legacy_data,train_gaze,stability,reseat,quick}.py "$dest/"
+install -m644 gaze-calibration/{legacy_data,train_gaze,stability,reseat,quick,adaptive,adaptive_fit,wink_fit}.py "$dest/"
 dcs-gaze-session --check --personalize
 export DCS_TEST_MODEL="$(jq -r .EyeHome_EyeModel ~/.config/ProjectBabble/ApplicationData/LocalSettings.json)"
 (cd gaze-calibration && "$dest/fit-env/bin/python" -m unittest discover)
