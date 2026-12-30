@@ -48,6 +48,7 @@
 !/gaze-calibration/src/
 !/gaze-calibration/src/main.rs
 !/gaze-calibration/src/fit.rs
+!/gaze-calibration/src/wink.rs
 !/gaze-calibration/src/xr.rs
 !/gaze-calibration/run-calibration
 !/gaze-calibration/README.md

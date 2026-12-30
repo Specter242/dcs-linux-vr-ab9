@@ -112,6 +112,8 @@ def acquire(run, camera, passes):
         "model": model.name, "model_sha256": digest(model),
         "camera": camera, "camera_sha256": digest(binary),
         "tracker_sha256": digest(DLL), "passes": passes, "model_verified": False,
+        "calibrator_sha256": digest(PROGRAM),
+        "diagnostic_only": os.environ.get("DCS_GAZE_DIAGNOSTIC") == "1",
     }
     manifest = run / "session.json"
     manifest.write_text(json.dumps(metadata, indent=2))
@@ -153,7 +155,8 @@ def acquire(run, camera, passes):
             for number in range(1, passes + 1):
                 print(f"Fixation pass {number} of {passes}", flush=True)
                 output = "result" if number == 1 else f"result-{number}"
-                sp.run([PROGRAM, run / output], timeout=260, check=True)
+                if sp.run([PROGRAM, run / output], timeout=260).returncode:
+                    raise SystemExit(f"Fixation pass {number} stopped. Check {run / output} for a report.")
 
 
 def session(options):

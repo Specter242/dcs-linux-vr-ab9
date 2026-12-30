@@ -1,23 +1,41 @@
-//! Fit an affine map per model channel. A fixation has one vote regardless of
+//! Fit a regularized quadratic map per model channel. A fixation has one vote regardless of
 //! packet rate. Validation uses different locations, plus repeated center checks.
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 
 pub type Point = [f64; 2];
 pub type Pair = [Point; 2];
-type Map = [[f64; 3]; 2];
-const IDENTITY: Map = [[0., 1., 0.], [0., 0., 1.]];
+pub type Map = [[f64; 6]; 2];
+const IDENTITY: Map = [[0., 1., 0., 0., 0., 0.], [0., 0., 1., 0., 0., 0.]];
 pub const CENTER: Point = [0., 0.];
-pub const TRAIN: [Point; 9] = [
+// Start at center, then sweep across the panel and peripheral sightlines.
+// The two lower validation points are inside the training grid.
+pub const TRAIN: [Point; 25] = [
     CENTER,
+    [-8., 0.],
     [-16., 0.],
-    [-16., 11.],
-    [0., 11.],
-    [16., 11.],
+    [-16., 5.],
+    [-16., 12.],
+    [-8., 12.],
+    [0., 12.],
+    [8., 12.],
+    [16., 12.],
+    [16., 5.],
+    [8., 5.],
+    [0., 5.],
+    [-8., 5.],
+    [8., 0.],
     [16., 0.],
-    [16., -11.],
-    [0., -11.],
-    [-16., -11.],
+    [16., -9.],
+    [8., -9.],
+    [0., -9.],
+    [-8., -9.],
+    [-16., -9.],
+    [-16., -17.],
+    [-8., -17.],
+    [0., -17.],
+    [8., -17.],
+    [16., -17.],
 ];
 pub const CHECK: [Point; 12] = [
     CENTER,
@@ -29,8 +47,8 @@ pub const CHECK: [Point; 12] = [
     [-12., 0.],
     [0., 8.],
     [12., 0.],
-    [9., -17.],
-    [-9., -17.],
+    [11., -17.],
+    [-11., -17.],
     CENTER,
 ];
 
@@ -73,54 +91,109 @@ pub fn summarize(samples: &[Pair]) -> Option<(Pair, Point)> {
     Some((out, scatter))
 }
 
-fn apply(m: Map, [x, y]: Point) -> Point {
-    m.map(|[a, b, c]| a + b * x + c * y)
+// Keep curvature bounded outside the grid. The tracker adapter implements
+// the same equation in double precision before converting back to [0,1].
+fn basis([x, y]: Point) -> [f64; 6] {
+    let u = (x / 20.).clamp(-1., 1.);
+    let v = (y / 20.).clamp(-1., 1.);
+    [1., x / 20., y / 20., u * u, u * v, v * v]
 }
 
-fn fit(samples: &[Pair], eye: usize) -> Result<Map> {
-    // Center the inputs so the intercept drops out of the 2x2 normal equations.
-    // The target grid has zero mean on each axis.
-    let mean: Point = std::array::from_fn(|k| {
-        samples.iter().map(|s| s[eye][k]).sum::<f64>() / samples.len() as f64
-    });
-    let mut xx = 0.;
-    let mut yy = 0.;
-    let mut xy = 0.;
-    let mut rhs = [[0.; 2]; 2];
-    for (s, t) in samples.iter().zip(TRAIN) {
-        let x = s[eye][0] - mean[0];
-        let y = s[eye][1] - mean[1];
-        xx += x * x;
-        yy += y * y;
-        xy += x * y;
-        for k in 0..2 {
-            rhs[k][0] += x * t[k];
-            rhs[k][1] += y * t[k];
-        }
-    }
-    let det = xx * yy - xy * xy;
+pub fn apply(m: Map, p: Point) -> Point {
+    let [_, _, _, xx, xy, yy] = basis(p);
+    m.map(|[a, b, c, d, e, f]| {
+        (a + b * p[0] + c * p[1] + d * xx + e * xy + f * yy).clamp(-45., 45.)
+    })
+}
+
+// Solve for both axes with the same pivoted system. Scale inputs to
+// roughly unit range. Penalize only curvature, preserving pure offsets,
+// scale and rotation exactly. One reweighting limits isolated bad targets.
+fn fit(samples: &[Pair], targets: &[Point], eye: usize) -> Result<Map> {
     ensure!(
-        det.is_finite() && det > 1.0,
-        "channel {} lacks independent horizontal and vertical motion",
-        eye + 1
+        samples.len() == targets.len() && samples.len() >= 9,
+        "insufficient training data"
     );
-    let m = rhs.map(|[u, v]| {
-        let b = (u * yy - v * xy) / det;
-        let c = (v * xx - u * xy) / det;
-        [-mean[0] * b - mean[1] * c, b, c]
-    });
-    Ok(m)
+    let mut map = IDENTITY;
+    for pass in 0..2 {
+        let mut system = [[0.; 8]; 6];
+        for (s, t) in samples.iter().zip(targets) {
+            let p = s[eye];
+            let w = if pass == 0 {
+                1.
+            } else {
+                2.0 / distance(apply(map, p), *t).max(2.)
+            };
+            let z = basis(p);
+            for (i, row) in system.iter_mut().enumerate() {
+                for j in 0..6 {
+                    row[j] += w * z[i] * z[j];
+                }
+                for k in 0..2 {
+                    row[6 + k] += w * z[i] * t[k];
+                }
+            }
+        }
+        for (i, row) in system.iter_mut().enumerate().skip(3) {
+            row[i] += 0.15;
+        }
+        for col in 0..6 {
+            let best = (col..6)
+                .max_by(|&a, &b| system[a][col].abs().total_cmp(&system[b][col].abs()))
+                .unwrap();
+            system.swap(col, best);
+            let pivot = system[col][col];
+            ensure!(
+                pivot.is_finite() && pivot.abs() > 1e-7,
+                "channel {} lacks independent horizontal and vertical motion",
+                eye + 1
+            );
+            for val in &mut system[col] {
+                *val /= pivot;
+            }
+            let pivot_row = system[col];
+            for (i, row) in system.iter_mut().enumerate() {
+                if i == col {
+                    continue;
+                }
+                let scale = row[col];
+                for (value, term) in row.iter_mut().zip(pivot_row) {
+                    *value -= scale * term;
+                }
+            }
+        }
+        map = std::array::from_fn(|k| {
+            std::array::from_fn(|j| system[j][6 + k] / if j == 1 || j == 2 { 20. } else { 1. })
+        });
+    }
+    Ok(map)
 }
 
 fn plausible(map: &Map) -> bool {
     map.iter().enumerate().all(|(k, row)| {
-        row[0].abs() <= 8. && (0.65..=1.35).contains(&row[1 + k]) && row[2 - k].abs() <= 0.30
+        // A monotone main axis even at the extremes of the clipped basis.
+        let min_slope = row[k + 1] - (2. * row[3 + 2 * k].abs() + row[4].abs()) / 20.;
+        row[0].abs() <= 8.
+            && (0.65..=1.35).contains(&row[k + 1])
+            && row[2 - k].abs() <= 0.30
+            && row[3..].iter().all(|v| v.abs() <= 6.)
+            && row[3..].iter().map(|v| v.abs()).sum::<f64>() <= 8.
+            && min_slope >= 0.25
     })
 }
 
 fn solve(rows: &[Pair]) -> [Result<Map>; 2] {
     let train = &rows[..TRAIN.len()];
-    [fit(train, 0), fit(train, 1)]
+    [fit(train, &TRAIN, 0), fit(train, &TRAIN, 1)]
+}
+
+pub fn plausible_maps(rows: &[Pair]) -> Option<[Map; 2]> {
+    if rows.len() < TRAIN.len() {
+        return None;
+    }
+    let [a, b] = solve(rows);
+    let maps = [a.ok()?, b.ok()?];
+    maps.iter().all(plausible).then_some(maps)
 }
 
 fn coefficients(fits: &[Result<Map>; 2]) -> Value {
@@ -229,7 +302,7 @@ pub fn evaluate(rows: &[Pair], closures: &[Point]) -> Result<(Value, Option<Valu
         "combined median improvement below 0.25 degrees"
     } else {
         report["accepted"] = json!(true);
-        return Ok((report, Some(json!({"version":1,"eyes":coefficients}))));
+        return Ok((report, Some(json!({"version":2,"eyes":coefficients}))));
     };
     report["reason"] = json!(reason);
     Ok((report, None))
@@ -248,11 +321,50 @@ mod tests {
             .collect()
     }
     #[test]
+    fn nonlinear_maps_generalize_to_unseen_targets() {
+        assert!(CHECK.iter().all(|p| *p == CENTER || !TRAIN.contains(p)));
+        let rows: Vec<_> = TRAIN
+            .into_iter()
+            .chain(CHECK)
+            .map(|[x, y]| {
+                [
+                    [x + 2. + 0.005 * y * y, y + 1.5 - 0.003 * x * x],
+                    [x + 3. - 0.004 * x * y, y + 1.],
+                ]
+            })
+            .collect();
+        let (report, profile) = evaluate(&rows, &OPEN).unwrap();
+        assert!(profile.is_some(), "{report}");
+        for s in report["corrected_deg"].as_array().unwrap() {
+            assert!(s[2].as_f64().unwrap() < 0.5, "{s}");
+        }
+        let mut outlier = rows;
+        outlier[6][0][0] += 10.;
+        let m = plausible_maps(&outlier).unwrap();
+        assert!(distance(apply(m[0], [2., 1.5]), CENTER) < 0.5);
+    }
+
+    #[test]
+    fn limits_curvature_and_extrapolation() {
+        let mut m = IDENTITY;
+        m[0][3] = 2.;
+        m[0][4] = -1.;
+        m[0][5] = 3.;
+        assert_eq!(apply(m, [30., -25.]), [36., -25.]);
+        assert_eq!(apply(m, [60., -60.]), [45., -45.]);
+        assert!(plausible(&m));
+        m[0][5] = 6.;
+        assert!(!plausible(&m));
+        m[0] = [0., 0.7, 0., 6., 0., 0.];
+        assert!(!plausible(&m));
+    }
+
+    #[test]
     fn recovers_separate_maps() {
         let rows = trial();
         let (report, p) = evaluate(&rows, &OPEN).unwrap();
         let profile = p.unwrap();
-        assert_eq!(profile["version"], 1);
+        assert_eq!(profile["version"], 2);
         assert_eq!(profile["eyes"], report["fitted_coefficients"]);
         assert!(fitted_coefficients(&rows[..TRAIN.len() - 1]).is_null());
         assert_eq!(

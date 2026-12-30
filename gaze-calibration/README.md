@@ -3,10 +3,16 @@
 Run `dcs-gaze-session --camera fast --passes 2` on Specdesk with the Beyond seated normally, both
 Lighthouse stations green and DCS and SteamVR closed. Keep your head steady,
 look at the small white center of the ring with both eyes and follow it as
-it moves. Blink normally. The test advances automatically and usually takes
-about 35 seconds per pass after tracking starts. Keep the headset in place
-through the brief gap between passes. The test may hold a target longer if
-the readings are unstable. No controller or Fly button is involved.
+it moves. Blink normally. After the 37th target the dot stays in the center.
+Follow each prompt and return your gaze to the dot. Close the named eye,
+open both, close the other eye, then open both. Hold each position until
+the prompt changes. Each cue lasts three seconds, with the first half for
+reading and settling. If you cannot comfortably close one eye, keep both
+open and let the checks finish. The report will flag the missing wink.
+
+Allow about 75 seconds per pass after tracking starts. Keep the headset in
+place through the brief gap between passes. The test may hold a target
+longer if the readings are unstable. No controller or Fly button is involved.
 
 Compare the passes for repeatability before applying anything. For the
 original camera comparison, run `dcs-gaze-session --camera stock`. The
@@ -31,11 +37,20 @@ model and the simulator installation unchanged.
 ## What the check measures
 
 The Rust application displays a head-relative OpenXR target two meters away.
-The nine fitting locations span ±16° horizontally and ±11° vertically. Each
-eye gets an independent correction for offset, gain and tilt. Both maps
+The 25 fitting locations span ±16° horizontally and −17° to +12° vertically.
+Each model channel gets an independent quadratic correction. Both maps
 target the direction from the center of the headset to the same visible
 point. This estimates a shared foveation direction at one distance. It
 doesn't model changes in convergence at other distances.
+
+For each output axis the version 2 profile stores six coefficients in
+the order `1, x, y, u², uv, v²`, where x and y are raw angles in degrees.
+The variables u and v are x/20 and y/20 clipped to [−1, 1]. Clipping
+limits the nonlinear correction outside the grid. The solver regularizes
+the three curvature terms and downweights targets with initial residuals
+above 2° on a second fit. Validation targets and wink samples never
+participate in fitting. This calibrates the existing model output without
+retraining the model or adding a smoothing delay.
 
 The application samples after a settling period and rejects blinks,
 nonfinite packets, insufficient coverage and unstable fixations. Each target
@@ -49,6 +64,12 @@ thresholds, subject to validation on the physical headset.
 * Allow at most 0.15° regression in median or 90th-percentile error on either
   eye or the combined estimate. Require at least 0.25° lower combined median.
 * Reject implausible transforms, including axis reversal or missing movement.
+* Both winks must identify distinct closed channels. At least 60% of sampled
+  frames per cue must match, with 15 usable observations spanning at least
+  500 ms. A closed channel must read at least 0.65 closure while an open
+  channel must read at most 0.35. Visible channels must have at most 3°
+  of 90th-percentile scatter. Each visible eye must stay within 3° of center
+  and shift at most 2° between the wink and reopening.
 
 The printout gives the private run directory under
 `~/.local/state/dcs-linux/calibration`. Check `session.json` for the model
@@ -58,8 +79,14 @@ is missing or the tracker falls back to its default. The calibrator saves
 `result/report.json` on completion and on handled session errors. The
 second pass uses `result-2/report.json`.
 No eye images or raw packet history are saved. Treat the report and profile
-as personal data. In the report, channel order follows the model. A physical
-left/right assignment needs a separate wink check.
+as personal data. In the report, channel order follows the model.
+
+* `wink_check` records the four prompts. `left_channel` and `right_channel`
+  give one-based model slots inferred from distinct closures, assuming
+  the named eye was closed each time. `left_open` describes the left eye
+  during the close-right prompt and vice versa. The estimate assumes
+  the wink guard uses the visible eye. It excludes the closed gaze angle
+  and does not measure the final rendered focus position.
 
 * `center_offsets_deg` contains the three center visits, each with two
   horizontal/vertical pairs. Positive angles point right and up.
@@ -84,7 +111,10 @@ left/right assignment needs a separate wink check.
 Only a passing run writes `result/candidate.json`. No profile activates
 automatically. Use a separate patched Baballonia process with
 `BABALLONIA_DCS_CALIBRATION_FILE` set to the absolute candidate path for
-a comparison. Leave the variable unset to roll back. The adapter validates
+a comparison. Also set `BABALLONIA_DCS_WINK_GUARD=1` in that process
+to exclude closed-eye readings as tested. Leave both variables unset to
+roll back. The adapter accepts version 1 linear profiles and version 2
+quadratic profiles. It validates
 the file and transforms the two gaze estimates before filtering and wink
 handling. Invalid profiles stop that test process. Leave
 `BABALLONIA_DCS_CALIBRATION_STREAM` unset outside calibration.

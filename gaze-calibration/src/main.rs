@@ -1,4 +1,5 @@
 mod fit;
+mod wink;
 mod xr;
 
 use anyhow::{ensure, Context, Result};
@@ -18,6 +19,7 @@ struct Counts {
     closed: [usize; 2],
 }
 
+#[derive(Clone, Copy)]
 struct Sample {
     angles: Pair,
     closure: Point,
@@ -60,6 +62,7 @@ fn decode(packet: &[u8], counts: &mut Counts) -> Option<Sample> {
 #[derive(Default)]
 struct Trial {
     diagnostic: bool,
+    winks: wink::Checks,
     start: Option<Instant>,
     last: Option<Instant>,
     first_sample: Option<Instant>,
@@ -86,6 +89,30 @@ impl Trial {
         self.counts = Counts::default();
     }
 
+    fn next(
+        &mut self,
+        now: Instant,
+        ready: bool,
+        batch: &[Sample],
+    ) -> Result<Option<(f32, f32, xr::Cue)>> {
+        if self.rows.len() < TRAIN.len() + CHECK.len() {
+            if let Some([x, y]) = self.frame(now, ready, batch)? {
+                return Ok(Some((x as f32, y as f32, xr::Cue::Normal)));
+            }
+        }
+        if self
+            .last
+            .is_some_and(|t| now.duration_since(t) > Duration::from_millis(200))
+        {
+            self.winks.reset();
+        }
+        self.last = Some(now);
+        Ok(self
+            .winks
+            .frame(now, ready, batch.last())
+            .map(|cue| (0., 0., cue)))
+    }
+
     fn frame(&mut self, now: Instant, ready: bool, batch: &[Sample]) -> Result<Option<Point>> {
         if !ready
             || self
@@ -100,7 +127,7 @@ impl Trial {
         }
         let start = *self.start.get_or_insert(now);
         let ms = now.duration_since(start).as_millis();
-        let settle = if self.rows.is_empty() { 2200 } else { 700 };
+        let settle = if self.rows.is_empty() { 4000 } else { 700 };
         // Use the newest observation per frame. Never substitute an earlier
         // open eye reading for a newer blink in the same packet burst.
         let mut usable = false;
@@ -210,9 +237,7 @@ fn main() -> Result<()> {
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(trial
-            .frame(Instant::now(), ready, &batch)?
-            .map(|[x, y]| (x as f32, y as f32)))
+        trial.next(Instant::now(), ready, &batch)
     });
     finish(dir, &trial, session)
 }
@@ -231,6 +256,14 @@ fn finish(dir: &Path, trial: &Trial, session: Result<()>) -> Result<()> {
         .chain(CHECK)
         .take(trial.rows.len())
         .collect();
+    let winks = trial.winks.report(&trial.rows);
+    if winks["passed"] != true && report["accepted"] == true {
+        report["accepted"] = false.into();
+        report["reason"] = winks["reason"].clone();
+    }
+    report["wink_check"] = winks;
+    report["training_targets"] = TRAIN.len().into();
+    report["profile_version"] = 2.into();
     report["diagnostic_only"] = trial.diagnostic.into();
     if trial.diagnostic {
         report["accepted"] = false.into();
@@ -247,7 +280,7 @@ fn finish(dir: &Path, trial: &Trial, session: Result<()>) -> Result<()> {
     report["fixation_p90_radius_deg"] = serde_json::json!(trial.scatter);
     save(&dir.join("report.json"), &report)?;
     let (_, profile) = result?;
-    if let Some(profile) = profile.filter(|_| !trial.diagnostic) {
+    if let Some(profile) = profile.filter(|_| report["accepted"] == true) {
         save(&dir.join("candidate.json"), &profile)?;
         println!("Candidate saved for review. Active settings unchanged.");
     } else {
@@ -316,7 +349,7 @@ mod tests {
     fn rejected_closures_remain_visible() {
         let t = Instant::now();
         let mut trial = Trial::default();
-        for n in 0..240 {
+        for n in 0..350 {
             let shut = Sample {
                 angles: [fit::CENTER; 2],
                 closure: [0.6, 0.1],
@@ -337,71 +370,70 @@ mod tests {
         assert_eq!(trial.failures[0]["usable_frames"], 0);
     }
     #[test]
-    fn diagnostic_never_activates_a_fit() {
-        let mut trial = Trial {
-            diagnostic: true,
-            ..Trial::default()
-        };
-        let t = Instant::now();
-        let mut dot = fit::CENTER;
-        for n in 0..3200 {
-            let [x, y] = dot;
-            let jitter = match n % 5 {
-                0 => 6.,
-                1 => -6.,
-                _ => 0.,
+    fn profile_requires_valid_grid_and_both_winks_outside_diagnostic_mode() {
+        use xr::Cue;
+        for (diagnostic, wink) in [(false, true), (false, false), (true, true)] {
+            let mut trial = Trial {
+                diagnostic,
+                ..Trial::default()
             };
-            let pair = [[x + 2. + jitter, y], [x + 2., y]];
-            let Some(next) = trial
-                .frame(t + Duration::from_millis(n * 16), true, &[open(pair)])
+            let t = Instant::now();
+            let mut dot = (0., 0., Cue::Normal);
+            for n in 0..5500 {
+                let (x, y, cue) = dot;
+                let (x, y) = (x as f64, y as f64);
+                let mut s = open([[x + 2., y], [x + 2., y]]);
+                if diagnostic && cue == Cue::Normal {
+                    s.angles[0][0] += match n % 5 {
+                        0 => 6.,
+                        1 => -6.,
+                        _ => 0.,
+                    };
+                }
+                if wink {
+                    match cue {
+                        Cue::CloseLeft => s.closure[0] = 0.95,
+                        Cue::CloseRight => s.closure[1] = 0.95,
+                        _ => {}
+                    }
+                }
+                let Some(next) = trial
+                    .next(t + Duration::from_millis(n * 16), true, &[s])
+                    .unwrap()
+                else {
+                    break;
+                };
+                dot = next;
+            }
+            assert!(fit::evaluate(&trial.rows, &trial.usable_medians)
                 .unwrap()
-            else {
-                break;
-            };
-            dot = next;
+                .1
+                .is_some());
+            assert!(trial.scatter.iter().all(|s| (s[0] > 3.) == diagnostic));
+            let dir = std::env::temp_dir().join(format!("gaze-diag-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            finish(&dir, &trial, Ok(())).unwrap();
+            let candidate = dir.join("candidate.json");
+            let expected = wink && !diagnostic;
+            assert_eq!(candidate.exists(), expected);
+            if expected {
+                std::fs::remove_file(candidate).unwrap();
+            }
+            let path = dir.join("report.json");
+            let data: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(data["accepted"], expected);
+            assert_eq!(data["wink_check"]["passed"], wink);
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_dir(dir).unwrap();
         }
-        assert!(fit::evaluate(&trial.rows, &trial.usable_medians)
-            .unwrap()
-            .1
-            .is_some());
-        assert!(trial.scatter.iter().all(|s| s[0] > 3.));
-        let dir = std::env::temp_dir().join(format!("gaze-diag-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        finish(&dir, &trial, Ok(())).unwrap();
-        assert!(!dir.join("candidate.json").exists());
-        let path = dir.join("report.json");
-        let data: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(data["accepted"], false);
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(dir).unwrap();
     }
-    #[test]
-    fn synthetic_session() {
-        let t = Instant::now();
-        let mut trial = Trial::default();
-        let mut dot = fit::CENTER;
-        for ms in (0..45_000).step_by(16) {
-            let [x, y] = dot;
-            let pair = [[x + 3., y + 1.], [x - 1., y + 1.]];
-            let Some(p) = trial
-                .frame(t + Duration::from_millis(ms), true, &[open(pair)])
-                .unwrap()
-            else {
-                break;
-            };
-            dot = p;
-        }
-        assert!(fit::evaluate(&trial.rows, &trial.usable_medians)
-            .unwrap()
-            .1
-            .is_some());
-    }
+
     #[test]
     fn focus_loss_and_no_data() {
         let mut trial = Trial::default();
         let t = Instant::now();
-        for ms in (0..3000).step_by(20) {
+        for ms in (0..4800).step_by(20) {
             trial
                 .frame(
                     t + Duration::from_millis(ms),
@@ -411,10 +443,10 @@ mod tests {
                 .unwrap();
         }
         trial
-            .frame(t + Duration::from_millis(3000), false, &[])
+            .frame(t + Duration::from_millis(4800), false, &[])
             .unwrap();
         assert!(trial.samples.is_empty());
-        assert!((3001..20000).step_by(20).any(|ms| trial
+        assert!((4801..23000).step_by(20).any(|ms| trial
             .frame(t + Duration::from_millis(ms), true, &[])
             .is_err()));
     }
