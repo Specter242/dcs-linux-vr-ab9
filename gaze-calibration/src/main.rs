@@ -1,4 +1,6 @@
 mod fit;
+mod lids;
+mod training;
 mod wink;
 mod xr;
 
@@ -215,6 +217,9 @@ fn main() -> Result<()> {
         .mode(0o700)
         .create(dir)
         .context("choose a new output directory")?;
+    if std::env::var_os("DCS_GAZE_TRAINING").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return training::run(dir);
+    }
     let rx = UdpSocket::bind("127.0.0.1:19021")?;
     rx.set_nonblocking(true)?;
     let mut trial = Trial {
