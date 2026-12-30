@@ -1,5 +1,5 @@
 //! Causal, diagnostic-only gaze estimates. The tracker sees one feature vector,
-//! its receipt time and an explicit initial calibration request. Target positions,
+//! its receipt time and an optional startup calibration. Validation targets,
 //! wink prompts and future samples are never inputs.
 use crate::fit::{distance, fixation, percentile, Pair, Point};
 use anyhow::{ensure, Context, Result};
@@ -9,6 +9,8 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 mod recovery;
+mod startup;
+pub use startup::STARTUP;
 
 const N: usize = 222;
 const HOLD_MS: u64 = 120;
@@ -41,6 +43,21 @@ struct Model {
 }
 
 impl Model {
+    fn predict(&self, f: &[f32]) -> Pair {
+        // Estimate the full correction from camera features for every frame.
+        // Clamp extrapolation. Never infer center from a stationary eye.
+        std::array::from_fn(|eye| {
+            std::array::from_fn(|axis| {
+                let raw = (f64::from(f[3 * eye + 1 - axis]) - 0.5) * 90.;
+                (raw + self.correction[eye][axis].eval(f).clamp(-25., 25.)).clamp(-45., 45.)
+            })
+        })
+    }
+
+    fn open(&self, f: &[f32]) -> bool {
+        f[2] <= 0.35 && f[5] <= 0.35 && self.wink.iter().all(|w| w.eval(f) < 0.5)
+    }
+
     fn read(v: &Value) -> Result<Self> {
         ensure!(
             v["version"] == 1 && v["diagnostic_only"] == true,
@@ -121,6 +138,7 @@ pub struct Tracker {
     initial: Vec<Pair>,
     count: usize,
     anchored: Option<bool>,
+    startup: Option<startup::Calibration>,
 }
 
 fn translate(a: Point, delta: Point, scale: f64) -> Point {
@@ -146,6 +164,7 @@ impl Tracker {
             initial: Vec::with_capacity(160),
             count: 0,
             anchored: None,
+            startup: None,
         })
     }
 
@@ -182,18 +201,11 @@ impl Tracker {
                 self.count = 0;
             }
         }
-        // Estimate the full correction from camera features for every frame.
-        // Clamp extrapolation. Never infer center from a stationary eye.
-        let predicted: Pair = std::array::from_fn(|eye| {
-            std::array::from_fn(|axis| {
-                let raw = (f64::from(f[3 * eye + 1 - axis]) - 0.5) * 90.;
-                (raw + self.model.correction[eye][axis].eval(f).clamp(-25., 25.)).clamp(-45., 45.)
-            })
-        });
+        let predicted = self.model.predict(f);
         let wink = self.model.wink.each_ref().map(|w| w.eval(f));
         if center {
             ensure!(
-                self.anchored.is_none() && self.count < 1024,
+                self.anchored.is_none() && self.startup.is_none() && self.count < 1024,
                 "unexpected center request"
             );
             self.count += 1;
@@ -235,9 +247,24 @@ impl Tracker {
         let recovery_age = h.reopened.map(|t| ms - t);
         let recovering =
             recovery_age.is_some_and(|age| age < 180 || (age <= 25000 && strength >= 0.5));
-        let adjustment = h
+        let mut adjustment = h
             .recovery
             .update(ms, dt, h.closed, [f[2].into(), f[5].into()], eyes);
+        let mut prior = [1., 1.];
+        if let Some(right) = self.startup.as_ref().and_then(|cal| cal.right_weight) {
+            // Preserve the scale of the stronger confidence and leave a lone
+            // open eye alone. A rejected calibration keeps legacy behavior.
+            if !closing {
+                prior = [right, 1. - right].map(|p| p / right.max(1. - right));
+            }
+            // Eyelid asymmetry can point to the wrong eye on a new fit.
+            // Suppress both the weight penalty and pitch shift together
+            // when they conflict with the measured startup errors.
+            let agreement = (right - 0.5) * adjustment.preference.signum();
+            let gain = (0.5 + agreement * 10.).clamp(0., 1.);
+            adjustment.preference *= gain;
+            adjustment.pitch = adjustment.pitch.map(|v| v * gain);
+        }
         let confidence: Point = std::array::from_fn(|i| {
             if h.closed[i] {
                 0.
@@ -250,7 +277,8 @@ impl Tracker {
                 } else {
                     adjustment.preference
                 };
-                reliability * (1. - 0.85 * penalty.max(0.)) / (1. + (error[i] / 3.).powi(2))
+                prior[i] * reliability * (1. - 0.85 * penalty.max(0.))
+                    / (1. + (error[i] / 3.).powi(2))
             }
         });
         let weight = match h.closed {
@@ -315,35 +343,60 @@ impl Tracker {
             h.observe(ms, output);
         }
         h.last = Some(output);
-        Ok(
-            json!({"eyes":eyes,"unaligned":unaligned,"recovery_preference":adjustment.preference,
+        let mut result = json!({"eyes":eyes,"unaligned":unaligned,"recovery_preference":adjustment.preference,
             "recovery_pitch":adjustment.pitch,"xy":output,"confidence":confidence,"right_weight":weight,
             "closed":h.closed,"held":held,"recovering":recovering,"anchored":self.anchored,
-            "error":error,"wink":wink,"recovery_score":strength}),
-        )
+            "error":error,"wink":wink,"recovery_score":strength});
+        if let Some(cal) = &self.startup {
+            result["startup"] = cal.report.clone();
+        }
+        Ok(result)
     }
 }
 
-// Binary records on stdin contain only time, one calibration bit and 222
-// float32 features. No target labels or expression cues enter the estimator.
+// Optional startup prefix (flags 2, 3, 4 in order) precedes ordinary
+// tracking (0). The legacy center experiment (1) is mutually exclusive.
+// Every record carries a timestamp and 222 float32 features.
 pub fn replay(path: &Path) -> Result<()> {
     let mut tracker = Tracker::load(path)?;
     let mut reader = BufReader::new(std::io::stdin().lock());
     let mut writer = BufWriter::new(std::io::stdout().lock());
     let mut buf = [0u8; 9 + 4 * N];
     let mut frame = [0f32; N];
+    let mut blocks: Vec<Vec<Vec<f32>>> = Vec::new();
     while reader.read(&mut buf[..1])? != 0 {
         reader
             .read_exact(&mut buf[1..])
             .context("truncated replay")?;
         let ms = u64::from_le_bytes(buf[..8].try_into()?);
-        ensure!(buf[8] <= 1, "invalid anchor flag");
+
         for (v, b) in frame.iter_mut().zip(buf[9..].chunks_exact(4)) {
             *v = f32::from_le_bytes(b.try_into()?);
+        }
+        if buf[8] >= 2 {
+            let index = usize::from(buf[8] - 2);
+            ensure!(
+                tracker.history.time.is_none()
+                    && index < STARTUP.len()
+                    && (index == blocks.len() || index + 1 == blocks.len()),
+                "invalid startup order"
+            );
+            if index == blocks.len() {
+                blocks.push(Vec::new());
+            }
+            ensure!(blocks[index].len() < 1024, "oversized startup block");
+            blocks[index].push(frame.to_vec());
+            continue;
+        }
+        if !blocks.is_empty() {
+            ensure!(blocks.len() == STARTUP.len(), "incomplete startup");
+            tracker.calibrate([&blocks[0], &blocks[1], &blocks[2]])?;
+            blocks.clear();
         }
         serde_json::to_writer(&mut writer, &tracker.step(ms, &frame, buf[8] == 1)?)?;
         writeln!(writer)?;
     }
+    ensure!(blocks.is_empty(), "startup without tracking frames");
     writer.flush()?;
     Ok(())
 }
@@ -364,6 +417,14 @@ mod tests {
             "gaze":{"weights":[[x,zero],[zero,zero]],"errors":[e,zero]},
             "wink":{"wink_weights":lid,"recovery_weights":zero}})
     }
+    impl Tracker {
+        pub(crate) fn test_tracker() -> Self {
+            let mut model = test_model();
+            model["gaze"]["weights"][0][0][6] = json!(0.);
+            Self::new(&model).unwrap()
+        }
+    }
+
     fn sample(x: f32) -> [f32; N] {
         let mut f = [0.; N];
         f[0] = 0.5;
@@ -372,6 +433,71 @@ mod tests {
         f[4] = f[1];
         f
     }
+    fn biased(x: f32, weaker: usize) -> Vec<f32> {
+        let mut f = sample(x);
+        f[3 * weaker] -= 4. / 90.;
+        f[3 * weaker + 1] += 2. / 90.;
+        f.to_vec()
+    }
+
+    #[test]
+    fn startup_measures_either_eye_and_vetoes_a_conflicting_lid_signal() {
+        for weaker in 0..2 {
+            let mut t = Tracker::new(&test_model()).unwrap();
+            let blocks = STARTUP.map(|[x, _]| vec![biased(x as f32, weaker); 35]);
+            t.calibrate(blocks.each_ref().map(Vec::as_slice)).unwrap();
+            let mut f = biased(10., weaker);
+            for ms in (0..1000).step_by(20) {
+                let v = t.step(ms, &f, false).unwrap();
+                assert_eq!(v["startup"]["applied"], true);
+                assert!(v["confidence"][weaker].as_f64() < v["confidence"][1 - weaker].as_f64());
+                assert!((v["xy"][0].as_f64().unwrap() - 10.).abs() < 0.001);
+                assert!(v["xy"][1].as_f64().unwrap().abs() < 0.001);
+            }
+            // The more accurate eye shows more lid closure on reopening.
+            // Do not let that alone shift it toward the previously biased eye.
+            let lid = 3 * (1 - weaker) + 2;
+            f[lid] = 1.;
+            for ms in (1000..1600).step_by(20) {
+                let v = t.step(ms, &f, false).unwrap();
+                assert_eq!(v["confidence"][1 - weaker], 0.);
+            }
+            f[lid] = 0.12;
+            f[3 * weaker] -= 5. / 90.;
+            for ms in (1600..3000).step_by(20) {
+                let v = t.step(ms, &f, false).unwrap();
+                assert_eq!(v["recovery_preference"], 0.);
+                assert_eq!(v["recovery_pitch"], json!([0., 0.]));
+            }
+            assert!(t.calibrate(blocks.each_ref().map(Vec::as_slice)).is_err());
+            assert!(t.step(3000, &f, true).is_err());
+        }
+    }
+
+    #[test]
+    fn inadequate_startup_falls_back_without_a_partial_offset() {
+        for fault in 0..4 {
+            let mut t = Tracker::new(&test_model()).unwrap();
+            let mut blocks = STARTUP.map(|[x, _]| vec![biased(x as f32, 1); 30]);
+            match fault {
+                0 => blocks.swap(1, 2),
+                1 => blocks[0].truncate(14),
+                2 => blocks[2].iter_mut().take(16).for_each(|f| f[2] = 0.9),
+                _ => blocks[1].iter_mut().step_by(2).for_each(|f| f[4] += 0.2),
+            }
+            t.calibrate(blocks.each_ref().map(Vec::as_slice)).unwrap();
+            assert_eq!(t.offset, Pair::default());
+            let mut baseline = Tracker::new(&test_model()).unwrap();
+            for ms in (0..1200).step_by(20) {
+                let f = biased(-6., 1);
+                let mut v = t.step(ms, &f, false).unwrap();
+                assert_eq!(v["startup"]["applied"], false);
+                v.as_object_mut().unwrap().remove("startup");
+                assert_eq!(v, baseline.step(ms, &f, false).unwrap());
+            }
+        }
+    }
+
     #[test]
     fn static_glance_does_not_become_center_and_low_quality_eye_loses_weight() {
         let mut t = Tracker::new(&test_model()).unwrap();

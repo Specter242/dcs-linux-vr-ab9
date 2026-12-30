@@ -1,5 +1,6 @@
 """Freeze and replay the experimental Rust estimator. Never export a runtime profile."""
 import argparse
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import quick
 import train_gaze as g
 
 PACK = struct.Struct("<QB222f")
+STARTUP = [[0, 0], [-8, 0], [8, 0]]
 POST = [[8, 0], [0, -9], [-8, 0], [0, 8], [0, 0]]
 
 
@@ -47,8 +49,47 @@ def anchor(row):
     return row["phase"] == "grid" and row["index"] == 0
 
 
-def replay(binary, model, rows, center):
-    payload = b"".join(PACK.pack(r["ms"], int(center and anchor(r)), *r["frame"]) for r in rows)
+def split_startup(data):
+    """Separate the three accepted calibration windows from every validation frame."""
+    rows = data["timeline"]
+    if "startup_targets_deg" not in data:
+        g.require(len(data["grid"]) == 10, "Incomplete legacy grid")
+        return None, rows
+    targets = data["targets_deg"]
+    g.require(data["startup_targets_deg"] == targets[:3] == STARTUP
+              and len(data["grid"]) == len(targets) == 12
+              and sorted(map(tuple, targets[3:])) == sorted(quick.TARGETS + [(0, 0)] * 2),
+              "Unexpected startup or validation targets")
+    expected = [(phase, i) for phase, n in (("grid", 12), ("cue", 8), ("post", 5),
+                                            ("recovery", 1)) for i in range(n)]
+    blocks = []
+    end = 0
+    for (key, group), label in zip(groupby(rows, lambda r: (r["phase"], r["index"])),
+                                   expected, strict=True):
+        batch = list(group)
+        g.require(key == label and any(r["scored"] for r in batch), "Incomplete or unordered timeline")
+        if len(blocks) < len(STARTUP):
+            # Rejected attempts and settling samples remain in the timeline.
+            # They must never contribute to the estimated startup offsets.
+            frames = [r["frame"] for r in batch if r["scored"]]
+            g.require(all(r["estimate"] is None for r in batch)
+                      and frames == data["grid"][len(blocks)], "Startup windows disagree")
+            blocks.append(frames)
+            end += len(batch)
+    return blocks, rows[end:]
+
+
+def replay(binary, model, rows, center, startup=None):
+    # Only the three prearranged calibration slots carry a target identity.
+    # The Rust estimator emits one prediction per subsequent unlabeled frame.
+    prefix = b""
+    if startup is not None:
+        g.require(not center and len(startup) == len(STARTUP) and all(len(b) for b in startup),
+                  "Expected three startup blocks without a separate recenter")
+        prefix = b"".join(PACK.pack(0, 2+i, *frame)
+                          for i, block in enumerate(startup) for frame in block)
+    payload = prefix + b"".join(PACK.pack(r["ms"], int(center and anchor(r)), *r["frame"])
+                                for r in rows)
     proc = subprocess.run([binary, "--replay-adaptive", model], input=payload,
                           stdout=subprocess.PIPE, check=True, timeout=30)
     out = [json.loads(s) for s in proc.stdout.splitlines()]
@@ -111,8 +152,8 @@ def evaluate(data, rows, output):
     for name, key in (("grid", "targets_deg"), ("post", "post_targets_deg")):
         if key not in data:
             continue
-        pairs = [measure(groups[name, j], t) for j, t in enumerate(data[key])
-                 if not (name == "grid" and j == 0)]
+        first = (len(STARTUP) if "startup_targets_deg" in data else 1) if name == "grid" else 0
+        pairs = [measure(groups[name, j], data[key][j]) for j in range(first, len(data[key]))]
         report[name] = dict(errors_deg=summary(pairs), targets=pairs)
     report["center_applied"] = output[-1]["anchored"] is True
     if ("cue", 0) in groups:
@@ -185,20 +226,34 @@ def score(run, binary):
               and meta["capture_sha256"] == cfg["versions"]["capture"]
               and g.sha(file) not in cfg["training_sha256"], "Invalid validation inputs")
     data = read(file)
-    g.require(data["post_targets_deg"] == POST and len(data["grid"]) == 10
-              and len(data["cues"]) == 8, "Incomplete adaptive run")
-    rows = data["timeline"]
+    g.require(data["post_targets_deg"] == POST and len(data["cues"]) == 8, "Incomplete adaptive run")
+    startup, rows = split_startup(data)
     g.require(all(r["estimate"] is not None for r in rows), "Missing live estimates")
     live = [r["estimate"] for r in rows]
-    replayed = replay(binary, model, rows, False)
+    replayed = replay(binary, model, rows, False, startup)
     for key in ("xy", "eyes", "closed", "confidence", "held", "recovering", "right_weight",
                 "unaligned", "recovery_preference", "recovery_pitch"):
         np.testing.assert_allclose([v[key] for v in replayed], [v[key] for v in live], atol=1e-5)
-    calibrated = [r for r in rows if not anchor(r) or r["scored"]]
     report = dict(diagnostic_only=True, accepted=False, model_sha256=g.sha(model),
                   training_sha256=g.sha(file), error_columns=["median", "p90", "worst"],
-                  live=evaluate(data, rows, live),
-                  with_recenter=evaluate(data, calibrated, replay(binary, model, calibrated, True)))
+                  live=evaluate(data, rows, live))
+    if startup is not None:
+        for stream in (live, replayed):
+            first = stream[0]["startup"]
+            g.require(all(v["startup"] == first for v in stream), "Startup changed during validation")
+        recorded, expected = live[0]["startup"], replayed[0]["startup"]
+        g.require(recorded["applied"] is expected["applied"], "Startup application mismatch")
+        for key in ("offset_deg", "error_deg", "right_weight"):
+            if expected[key] is None:
+                g.require(recorded[key] is None, "Unexpected startup value")
+            else:
+                np.testing.assert_allclose(recorded[key], expected[key], atol=1e-5)
+        report["startup"] = recorded
+        print("Startup calibration", recorded)
+        report["without_startup"] = evaluate(data, rows, replay(binary, model, rows, False))
+    else:
+        calibrated = [r for r in rows if not anchor(r) or r["scored"]]
+        report["with_recenter"] = evaluate(data, calibrated, replay(binary, model, calibrated, True))
     quick.save(run / "adaptive-report.json", report)
     for key in ("grid", "post", "recovery"):
         print(key, report["live"][key]["errors_deg"])

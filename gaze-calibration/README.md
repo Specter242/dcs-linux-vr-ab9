@@ -3,16 +3,17 @@
 ## Adaptive validation after the three placements
 
 This experimental test runs the Rust predictor alongside the standalone
-OpenXR dot task. It uses only the current 222-value feature packet and past
-readings. The user sees the dot, and DCS receives no output. The launcher
+OpenXR dot task. After three known startup fixations, it uses only the
+current 222-value feature packet, its receipt time and past readings. The user sees the dot, and DCS receives no output. The launcher
 checks the model, camera, tracker, probe and calibrator hashes before starting.
 Keep the coefficients, features and reports private.
 
-Wear the headset normally and follow the dot with both eyes. After ten
-fixations, close and reopen each eye when prompted. After the last open
+Wear the headset normally and follow the dot with both eyes. The first
+three points are center, left and right. Keep following the dot through
+nine validation points. Close and reopen each eye when prompted. After the last open
 prompt, **follow the dot again** as it moves right, down, left, up and back
 to center. Keep both eyes on the final dot until it disappears. The sequence
-takes about 72 seconds after tracking starts. Blink normally.
+takes about 75 seconds after tracking starts, plus any retries. Blink normally.
 
 Prepare with the same model and camera used for the three placements.
 Set `series` to the completed short series, `history` to the earlier
@@ -38,15 +39,29 @@ dcs-gaze-session --check --adaptive-check "$trial/adaptive.json"
 
 With a fresh headset fit, use
 `dcs-gaze-session --adaptive-check "$trial/adaptive.json"`.
-Each new pass uses fixed coefficients. The scorer runs the same Rust
-predictor again without prompt or target information and checks its outputs
-against the live estimates. Initial center subtraction is a separate replay
-experiment. Compare ordinary fixations, individual cues, directional targets
-and ten two-second recovery windows in `adaptive-report.json`. A stationary
-output cannot pass the directional check by staying at the center.
+Each pass uses fixed model coefficients. The startup measurements apply
+only to this run. The scorer replays the accepted calibration windows, then
+checks the live estimates against Rust predictions from the unlabeled
+validation stream. The `startup` field of `adaptive-report.json` records
+whether the fit was applied, each eye's offset and mean error in degrees
+(right then left), and the initial right-eye weight. Compare `live` with
+`without_startup` for the same nine validation points, eight cues, five
+post-wink targets and ten two-second recovery windows. Neither score includes
+startup frames. Rejected attempts and settling frames supply no calibration
+labels. Older ten-point recordings use the separate center replay instead.
 
 ### What the predictor learns
 
+* The first 7.2 seconds measure gaze at center and eight degrees to each
+  side. Each accepted fixation gets equal weight. The tracker subtracts
+  the mean offset for each eye, then combines the error forecast with a
+  starting weight of 30–70% based on each eye's error before subtraction.
+  When the measured preference conflicts with the eyelid signal, the
+  tracker reduces or suppresses the post-wink pitch and weight adjustments.
+  Sparse or unstable capture windows repeat. If open-eye data are insufficient,
+  offsets exceed eight degrees per axis or the three estimates disagree by
+  more than four degrees from their mean, the test falls back to the
+  uncalibrated predictor and reports `startup.applied` as false.
 * Each frame gets a per-eye correction from both eyes' features. A second
   regression predicts the size of each eye's error using examples scored
   outside their training session. These estimates set relative weights.
@@ -77,10 +92,10 @@ output cannot pass the directional check by staying at the center.
 * Only this diagnostic fit includes the shifted earlier pass at half weight.
   The ordinary training gates are unchanged. In `development.json`, each
   gaze holdout excludes one placement from both gaze and error training.
-  The wink classifier has seen the third placement. The first subsequent
-  adaptive recording informed the recovery rules. Use a new headset fit
-  to check whether those rules generalize. A replay of either recording
-  is a development check.
+  The wink classifier has seen the third placement. The next two adaptive
+  recordings informed the recovery and startup rules. Their side targets
+  appeared later in the grid, so retrospective tests cannot establish
+  accuracy on a fresh fit. Use a new session to validate the complete sequence.
 * The report compares angular estimates before display rendering. It cannot
   establish gaze-to-photon latency, frame rate or multiplayer integrity.
   No score promotes a profile automatically.

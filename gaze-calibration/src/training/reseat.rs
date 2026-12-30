@@ -3,7 +3,10 @@
 use super::{
     receive, save, write_capture, Cue, Frame, Point, Target, Window, CUES, CYCLE, MAX_GAP, VALUES,
 };
-use crate::{fit, xr};
+use crate::{
+    adaptive::{Tracker, STARTUP},
+    fit, xr,
+};
 use anyhow::{bail, ensure, Result};
 use serde_json::json;
 use std::{
@@ -36,7 +39,7 @@ struct Timeline {
     origin: Option<Instant>,
     rows: Vec<Observation>,
     first: usize,
-    tracker: Option<crate::adaptive::Tracker>,
+    tracker: Option<Tracker>,
 }
 
 impl Timeline {
@@ -51,12 +54,13 @@ impl Timeline {
         let ms = now
             .duration_since(*self.origin.get_or_insert(now))
             .as_millis() as u64;
-        // Only timestamps and frames enter the shadow estimator. No
-        // target, scoring or prompt state is available to the predictor.
+        // Startup frames are calibrated together after all three windows
+        // pass. Validation then supplies only timestamps and features.
+        let startup = phase == "grid" && index < STARTUP.len();
         for frame in batch {
             let estimate = match &mut self.tracker {
-                Some(tracker) => tracker.step(ms, frame, false)?,
-                None => serde_json::Value::Null,
+                Some(tracker) if !startup => tracker.step(ms, frame, false)?,
+                _ => serde_json::Value::Null,
             };
             self.rows.push(Observation {
                 ms,
@@ -102,7 +106,7 @@ fn targets() -> Vec<Point> {
     locations.into_iter().map(|p| p.map(f64::from)).collect()
 }
 
-fn stable_center(frames: &[Frame]) -> bool {
+fn stable_fixation(frames: &[Frame]) -> bool {
     let open: Vec<fit::Pair> = frames
         .iter()
         .filter(|f| f[2] <= 0.35 && f[5] <= 0.35)
@@ -135,6 +139,20 @@ impl Check {
             targets: targets(),
             ..Self::default()
         }
+    }
+
+    fn adaptive(tracker: Tracker) -> Self {
+        let mut check = Self::new(3);
+        // Require a fresh movement before scoring the first validation point.
+        if check.targets[1] == STARTUP[STARTUP.len() - 1] {
+            check.targets.swap(1, 2);
+        }
+        check.targets.splice(..1, STARTUP);
+        check.timeline = Some(Timeline {
+            tracker: Some(tracker),
+            ..Timeline::default()
+        });
+        check
     }
 
     fn target(&self) -> Option<Target> {
@@ -226,13 +244,24 @@ impl Check {
 
         let window = std::mem::take(&mut self.window);
         if grid {
-            let accepted = window.covered(length) && (!first || stable_center(&window.frames));
+            let startup = self.timeline.is_some() && self.grid.len() < STARTUP.len();
+            let accepted =
+                window.covered(length) && (!(first || startup) || stable_fixation(&window.frames));
             if let Some(timeline) = &mut self.timeline {
                 timeline.end_attempt(accepted);
             }
             if accepted {
                 self.grid.push(window);
                 self.attempts = 0;
+                if startup && self.grid.len() == STARTUP.len() {
+                    if let Some(tracker) = self.timeline.as_mut().and_then(|t| t.tracker.as_mut()) {
+                        tracker.calibrate([
+                            &self.grid[0].frames,
+                            &self.grid[1].frames,
+                            &self.grid[2].frames,
+                        ])?;
+                    }
+                }
                 eprintln!(
                     "Measured target {} of {}",
                     self.grid.len(),
@@ -243,10 +272,10 @@ impl Check {
                 self.attempts += 1;
                 ensure!(
                     self.attempts < 3,
-                    "target {} lacked continuous data or stable initial center after three attempts",
+                    "target {} lacked continuous data or a stable startup fixation after three attempts",
                     self.grid.len() + 1
                 );
-                eprintln!("Repeating sparse target or unstable initial center");
+                eprintln!("Repeating sparse target or unstable startup fixation");
             }
         } else if wink {
             ensure!(
@@ -309,6 +338,7 @@ impl Check {
                 "recovery":self.recovery.frames, "recovery_ms":self.recovery.elapsed_ms,
         });
         if let Some(timeline) = &self.timeline {
+            data["startup_targets_deg"] = json!(STARTUP);
             data["post_targets_deg"] = json!(POST);
             data["post"] = json!(frames(&self.post));
             data["post_ms"] = json!(times(&self.post));
@@ -332,17 +362,15 @@ pub(super) fn run(dir: &Path, rx: &UdpSocket, placement: &OsStr, adaptive: bool)
         !adaptive || placement == 3,
         "adaptive check requires DCS_GAZE_RESEAT=3"
     );
-    let mut check = Check::new(placement);
-    if adaptive {
+    let mut check = if adaptive {
         let path = dir
             .parent()
             .expect("output directory")
             .join("adaptive.json");
-        check.timeline = Some(Timeline {
-            tracker: Some(crate::adaptive::Tracker::load(&path)?),
-            ..Timeline::default()
-        });
-    }
+        Check::adaptive(Tracker::load(&path)?)
+    } else {
+        Check::new(placement)
+    };
     let session = xr::run(|ready| {
         let batch = receive(rx, WIDTH)?;
         check.frame(Instant::now(), ready, batch)
@@ -411,35 +439,66 @@ mod tests {
 
     #[test]
     fn adaptive_timeline_covers_retries_saccades_winks_and_recovery() {
-        let mut check = Check::new(3);
-        check.timeline = Some(Timeline::default());
+        let mut check = Check::adaptive(Tracker::test_tracker());
+        assert_eq!(check.targets.len(), 12);
+        assert_eq!(&check.targets[..3], &STARTUP);
+        assert_ne!(check.targets[2], check.targets[3]);
+        assert_eq!(check.targets[7], fit::CENTER);
+        assert_eq!(check.targets[11], fit::CENTER);
         let start = Instant::now();
-        // Deliberately lose the first 4s center attempt to a closed eye.
-        let end = 4000 + 42400 + 4 * 1600 + 2700 + 20000;
+        // Lose the first center attempt to a closed eye and the first
+        // lateral attempt to scatter. Both must repeat before validation.
+        let post_start = 4000 + 1600 + 21600 + 24000;
+        let end = post_start + 4 * 1600 + 2700 + 20000;
         for ms in (0..=end).step_by(20) {
             let mut frame = sample(ms);
+            let (x, y, _) = check.target().unwrap();
+            frame[0] = 0.5 + (y - 3.) / 90.;
+            frame[1] = 0.5 + x / 90.;
+            frame[3] = 0.5 + y / 90.;
+            frame[4] = frame[1];
             if ms < 4000 {
                 frame[2] = 0.9;
+            } else if (8000..9600).contains(&ms) && ms % 40 == 0 {
+                frame[0] = 0.7;
             }
             let mut batch = vec![frame];
             if ms == 6200 {
-                batch.push(sample(6201)); // received together
+                let mut second = batch[0].clone();
+                second[6] = 6201.;
+                batch.push(second); // received together
             }
             let result = check
                 .frame(start + Duration::from_millis(ms), true, batch)
                 .unwrap();
-            if (46400..55500).contains(&ms) {
-                let index = ((ms - 46400) / 1600).min(4) as usize;
+            if ms < 12800 {
+                let index = if ms < 8000 {
+                    0
+                } else if ms < 11200 {
+                    1
+                } else {
+                    2
+                };
+                let [x, y] = STARTUP[index];
+                assert_eq!(result, Some((x as f32, y as f32, Cue::Normal)));
+            }
+            if (post_start..post_start + 9100).contains(&ms) {
+                let index = ((ms - post_start) / 1600).min(4) as usize;
                 let [x, y] = POST[index];
                 assert_eq!(result, Some((x as f32, y as f32, Cue::Normal)));
             }
             assert_eq!(result.is_none(), ms == end);
         }
+        assert_eq!(check.discarded, 2);
+        assert_eq!(check.grid[1].frames[0][6], 10300.);
+        assert_eq!(check.grid[2].frames[0][6], 11900.);
+        assert_eq!(check.grid[3].frames[0][6], 13500.);
         let dir = std::env::temp_dir().join(format!("gaze-adaptive-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         check.finish(&dir, Ok(())).unwrap();
         let file = dir.join("training.json");
         let data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(data["startup_targets_deg"], json!(STARTUP));
         assert_eq!(data["post_targets_deg"], json!(POST));
         assert_eq!(data["post_ms"][0][0], 0);
         assert_eq!(data["post_ms"][4][99], 1980);
@@ -453,8 +512,18 @@ mod tests {
             .all(|p| p[0]["ms"].as_u64() <= p[1]["ms"].as_u64()));
         assert!(rows[..300].iter().all(|r| r["scored"] == false));
         assert_eq!(rows[300]["scored"], true);
+        for row in rows {
+            if row["phase"] == "grid" && row["index"].as_u64().unwrap() < 3 {
+                assert!(row["estimate"].is_null());
+            } else {
+                let cal = &row["estimate"]["startup"];
+                assert_eq!(cal["applied"], true);
+                assert!(cal["right_weight"].as_f64().unwrap() < 0.5);
+                assert!((cal["offset_deg"][0][1].as_f64().unwrap() + 3.).abs() < 0.001);
+            }
+        }
         for (phase, key, count) in [
-            ("grid", "grid", 10),
+            ("grid", "grid", 12),
             ("cue", "cues", 8),
             ("post", "post", 5),
             ("recovery", "recovery", 1),
@@ -535,6 +604,7 @@ mod tests {
             );
             let data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
             assert!(data.get("timeline").is_none());
+            assert!(data.get("startup_targets_deg").is_none());
             assert!(data.get("post").is_none());
             assert_eq!(data["placement"], placement);
             assert_eq!(data["grid"][0].as_array().unwrap().len(), 100);
