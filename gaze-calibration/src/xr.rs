@@ -1,5 +1,5 @@
 //! A head-locked 2 m fixation target. Both quads use one static swapchain
-//! image. Only the target pose changes after the initial Vulkan upload.
+//! atlas. Only the target pose and selected tile change after upload.
 use anyhow::{bail, ensure, Context, Result};
 use ash::vk::{self, Handle};
 use openxr as xr;
@@ -7,8 +7,99 @@ use scopeguard::guard;
 use std::time::{Duration, Instant};
 
 const SIDE: u32 = 128;
+const WIDTH: u32 = 512;
+const TILE_HEIGHT: u32 = 256;
 const BACKGROUND: [u8; 4] = [54, 63, 72, 255];
+const TEAL: [u8; 4] = [108, 225, 218, 255];
 const STEREO: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cue {
+    Normal,
+    CloseLeft,
+    CloseRight,
+    BothOpen,
+}
+
+const CUES: [Cue; 4] = [Cue::Normal, Cue::CloseLeft, Cue::CloseRight, Cue::BothOpen];
+const HEIGHT: u32 = TILE_HEIGHT * CUES.len() as u32;
+
+impl Cue {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "",
+            Self::CloseLeft => "CLOSE LEFT EYE",
+            Self::CloseRight => "CLOSE RIGHT EYE",
+            Self::BothOpen => "OPEN BOTH EYES",
+        }
+    }
+
+    fn top(self) -> u32 {
+        self as u32 * TILE_HEIGHT
+    }
+}
+
+// Five columns per glyph, low bit at the top. Keep the headset prompt
+// independent of fonts installed in the host or calibration sandbox.
+fn glyph(letter: u8) -> [u8; 5] {
+    match letter {
+        b'B' => [0x7f, 0x49, 0x49, 0x49, 0x36],
+        b'C' => [0x3e, 0x41, 0x41, 0x41, 0x22],
+        b'E' => [0x7f, 0x49, 0x49, 0x49, 0x41],
+        b'F' => [0x7f, 0x09, 0x09, 0x09, 0x01],
+        b'G' => [0x3e, 0x41, 0x49, 0x49, 0x7a],
+        b'H' => [0x7f, 0x08, 0x08, 0x08, 0x7f],
+        b'I' => [0x00, 0x41, 0x7f, 0x41, 0x00],
+        b'L' => [0x7f, 0x40, 0x40, 0x40, 0x40],
+        b'N' => [0x7f, 0x04, 0x08, 0x10, 0x7f],
+        b'O' => [0x3e, 0x41, 0x41, 0x41, 0x3e],
+        b'P' => [0x7f, 0x09, 0x09, 0x09, 0x06],
+        b'R' => [0x7f, 0x09, 0x19, 0x29, 0x46],
+        b'S' => [0x46, 0x49, 0x49, 0x49, 0x31],
+        b'T' => [0x01, 0x01, 0x7f, 0x01, 0x01],
+        b'Y' => [0x03, 0x04, 0x78, 0x04, 0x03],
+        _ => unreachable!("unsupported cue letter"),
+    }
+}
+
+fn atlas() -> Vec<u8> {
+    let mut pixels = BACKGROUND.repeat((WIDTH * HEIGHT) as usize);
+    let mark = texture();
+    for cue in CUES {
+        let offset = |x, y| 4 * ((cue.top() + y) * WIDTH + x) as usize;
+        for (y, row) in mark.chunks_exact(4 * SIDE as usize).enumerate() {
+            let i = offset((WIDTH - SIDE) / 2, (TILE_HEIGHT - SIDE) / 2 + y as u32);
+            pixels[i..i + row.len()].copy_from_slice(row);
+        }
+        let text = cue.label();
+        if text.is_empty() {
+            continue;
+        }
+        // 35 pixels tall, about 1.1 degrees. Highlight the requested eye.
+        const SCALE: u32 = 5;
+        let left = (WIDTH - (text.len() as u32 * 6 - 1) * SCALE) / 2;
+        let mut word = 0;
+        for (index, letter) in text.bytes().enumerate() {
+            if letter == b' ' {
+                word += 1;
+                continue;
+            }
+            let ink = if word == 1 { TEAL } else { [255; 4] };
+            for (column, bits) in glyph(letter).into_iter().enumerate() {
+                let x = left + (index as u32 * 6 + column as u32) * SCALE;
+                for y in 0..7 * SCALE {
+                    if bits & (1 << (y / SCALE)) != 0 {
+                        for dx in 0..SCALE {
+                            let i = offset(x + dx, 38 + y);
+                            pixels[i..i + 4].copy_from_slice(&ink);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pixels
+}
 
 fn texture() -> Vec<u8> {
     let mut pixels = Vec::with_capacity((SIDE * SIDE * 4) as usize);
@@ -19,7 +110,7 @@ fn texture() -> Vec<u8> {
             pixels.extend_from_slice(&match r {
                 r if r < 4.5 => [255, 255, 255, 255],
                 r if r < 14.0 => [11, 16, 20, 255],
-                r if r < 18.0 => [108, 225, 218, 255],
+                r if r < 18.0 => TEAL,
                 r if r < 21.0 => [11, 16, 20, 255],
                 _ => BACKGROUND,
             });
@@ -49,7 +140,7 @@ fn target_pose(yaw: f32, pitch: f32) -> xr::Posef {
     }
 }
 
-pub fn run(mut frame: impl FnMut(bool) -> Result<Option<(f32, f32)>>) -> Result<()> {
+pub fn run(mut frame: impl FnMut(bool) -> Result<Option<(f32, f32, Cue)>>) -> Result<()> {
     let loader = unsafe { xr::Entry::load(&()) }.context("loading OpenXR")?;
     let mut extensions = xr::ExtensionSet::default();
     extensions.khr_vulkan_enable2 = true;
@@ -147,13 +238,13 @@ unsafe fn upload(
             | xr::SwapchainUsageFlags::SAMPLED,
         format: format.as_raw() as _,
         sample_count: 1,
-        width: SIDE,
-        height: SIDE,
+        width: WIDTH,
+        height: HEIGHT,
         face_count: 1,
         array_size: 1,
         mip_count: 1,
     })?;
-    let mut data = texture();
+    let mut data = atlas();
     if format == vk::Format::B8G8R8A8_SRGB {
         for px in data.chunks_exact_mut(4) {
             px.swap(0, 2);
@@ -242,8 +333,8 @@ unsafe fn upload(
                 .layer_count(1),
         )
         .image_extent(vk::Extent3D {
-            width: SIDE,
-            height: SIDE,
+            width: WIDTH,
+            height: HEIGHT,
             depth: 1,
         });
     device.cmd_copy_buffer_to_image(
@@ -284,13 +375,13 @@ fn present(
     wait: &mut xr::FrameWaiter,
     stream: &mut xr::FrameStream<xr::Vulkan>,
     image: &xr::Swapchain<xr::Vulkan>,
-    frame: &mut impl FnMut(bool) -> Result<Option<(f32, f32)>>,
+    frame: &mut impl FnMut(bool) -> Result<Option<(f32, f32, Cue)>>,
 ) -> Result<()> {
     use xr::SessionState as State;
     let view = session.create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)?;
     let local =
         session.create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)?;
-    let quad = |side: i32, metres: f32| {
+    let quad = |top: u32, width: u32, height: u32, metres_per_pixel: f32| {
         xr::CompositionLayerQuad::new()
             .space(&view)
             .eye_visibility(xr::EyeVisibility::BOTH)
@@ -298,21 +389,24 @@ fn present(
                 xr::SwapchainSubImage::new()
                     .swapchain(image)
                     .image_rect(xr::Rect2Di {
-                        offset: xr::Offset2Di { x: 0, y: 0 },
+                        offset: xr::Offset2Di {
+                            x: 0,
+                            y: top as i32,
+                        },
                         extent: xr::Extent2Di {
-                            width: side,
-                            height: side,
+                            width: width as i32,
+                            height: height as i32,
                         },
                     }),
             )
             .size(xr::Extent2Df {
-                width: metres,
-                height: metres,
+                width: width as f32 * metres_per_pixel,
+                height: height as f32 * metres_per_pixel,
             })
     };
     // The texture's upper left corner is solid slate. Stretch it behind the
     // fixation mark to maintain constant background luminance during saccades.
-    let background = quad(16, 20.0).pose(xr::Posef {
+    let background = quad(0, 16, 16, 20.0 / 16.0).pose(xr::Posef {
         position: xr::Vector3f {
             x: 0.0,
             y: 0.0,
@@ -379,13 +473,16 @@ fn present(
             continue;
         }
         match frame(valid) {
-            Ok(Some((yaw, pitch)))
+            Ok(Some((yaw, pitch, cue)))
                 if state.should_render && yaw.is_finite() && pitch.is_finite() =>
             {
-                let mark = quad(SIDE as i32, 0.14).pose(target_pose(yaw, pitch));
+                // Preserve the original 14 cm per 128 pixels and target center
+                // when switching prompts, even with only one eye open.
+                let mark = quad(cue.top(), WIDTH, TILE_HEIGHT, 0.14 / SIDE as f32)
+                    .pose(target_pose(yaw, pitch));
                 stream.end(time, blend, &[&background, &mark])?;
             }
-            Ok(Some((yaw, pitch))) => {
+            Ok(Some((yaw, pitch, _))) => {
                 stream.end(time, blend, &[])?;
                 ensure!(
                     yaw.is_finite() && pitch.is_finite(),
@@ -406,6 +503,42 @@ fn present(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cue_tiles_keep_the_same_target_and_background() {
+        let data = atlas();
+        assert_eq!(data.len(), (WIDTH * HEIGHT * 4) as usize);
+        let pitch = WIDTH as usize * 4;
+        let mark = texture();
+        for (y, row) in mark.chunks_exact(4 * SIDE as usize).enumerate() {
+            let i =
+                (y + (TILE_HEIGHT - SIDE) as usize / 2) * pitch + 4 * (WIDTH - SIDE) as usize / 2;
+            assert_eq!(&data[i..i + row.len()], row);
+        }
+        for (index, cue) in CUES.into_iter().enumerate() {
+            assert_eq!(cue.top(), index as u32 * TILE_HEIGHT);
+            let start = cue.top() as usize * pitch;
+            let tile = &data[start..start + pitch * TILE_HEIGHT as usize];
+            let label = &tile[..pitch * 96];
+            for ink in [TEAL, [255; 4]] {
+                assert_eq!(label.chunks_exact(4).any(|p| p == ink), cue != Cue::Normal);
+            }
+            // The prompt must leave clear space above the ring. From here
+            // to the bottom all four tiles should be identical.
+            let bottom = pitch * 96..tile.len();
+            assert_eq!(tile[bottom.clone()], data[bottom]);
+            for row in tile.chunks_exact(pitch).take(16) {
+                assert!(row.chunks_exact(4).all(|p| p == BACKGROUND));
+            }
+        }
+        if let Some(path) = std::env::var_os("GAZE_CUES_PPM") {
+            let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+            for pixel in data.chunks_exact(4) {
+                ppm.extend_from_slice(&pixel[..3]);
+            }
+            std::fs::write(path, ppm).unwrap();
+        }
+    }
 
     #[test]
     fn target_texture() {
