@@ -1,6 +1,8 @@
-//! Capture model outputs and embeddings from settled intervals. The first
+//! Capture model outputs and embeddings from fixation intervals. The first
 //! six floats stay in raw tracker order (vertical, horizontal, closure) × 2.
 //! No camera images enter this process.
+mod reseat;
+
 use crate::{
     fit::{Point, CHECK, TRAIN},
     lids, save,
@@ -30,27 +32,30 @@ const MAX_GAP: Duration = Duration::from_millis(200);
 type Frame = Vec<f32>;
 type Target = (f32, f32, Cue);
 
-fn decode(packet: &[u8]) -> Option<Frame> {
-    if packet.len() != VALUES * 4 {
+fn decode(packet: &[u8], width: usize) -> Option<Frame> {
+    if packet.len() != width * 4 {
         return None;
     }
     let values: Frame = packet
         .chunks_exact(4)
         .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
         .collect();
-    (values[..6].iter().all(|v| (-0.25..=1.25).contains(v))
-        && values[6..].iter().all(|v| v.is_finite()))
+    (values[..6]
+        .iter()
+        .chain(&values[VALUES..])
+        .all(|v| (-0.25..=1.25).contains(v))
+        && values[6..VALUES].iter().all(|v| v.is_finite()))
     .then_some(values)
 }
 
-fn receive(rx: &UdpSocket) -> Result<Vec<Frame>> {
+fn receive(rx: &UdpSocket, width: usize) -> Result<Vec<Frame>> {
     let mut batch = Vec::new();
     // The extra byte ensures an oversized or truncated packet fails decoding.
-    let mut packet = [0u8; VALUES * 4 + 1];
+    let mut packet = [0u8; reseat::WIDTH * 4 + 1];
     for _ in 0..256 {
         match rx.recv(&mut packet) {
             Ok(n) => {
-                if let Some(frame) = decode(&packet[..n]) {
+                if let Some(frame) = decode(&packet[..n], width) {
                     if !batch.contains(&frame) {
                         batch.push(frame);
                     }
@@ -67,6 +72,7 @@ fn receive(rx: &UdpSocket) -> Result<Vec<Frame>> {
 struct Window {
     start: Option<Instant>,
     frames: Vec<Frame>,
+    elapsed_ms: Vec<u64>,
     batches: usize,
     last_sample: Duration,
     max_gap: Duration,
@@ -75,18 +81,20 @@ struct Window {
 impl Window {
     // A burst may contain several genuine camera frames but constitutes
     // just one timing observation. Include gaps at both ends of the window.
-    fn collect(&mut self, elapsed: Duration, mut batch: Vec<Frame>, wink: bool) {
+    fn collect(&mut self, elapsed: Duration, mut batch: Vec<Frame>, truncate: bool) {
         if batch.is_empty() {
             return;
         }
         self.max_gap = self.max_gap.max(elapsed - self.last_sample);
         self.last_sample = elapsed;
         self.batches += 1;
-        if wink {
+        if truncate {
             for frame in &mut batch {
                 frame.truncate(6);
             }
         }
+        self.elapsed_ms
+            .extend(std::iter::repeat_n(elapsed.as_millis() as u64, batch.len()));
         self.frames.append(&mut batch);
     }
 
@@ -95,8 +103,22 @@ impl Window {
     }
 }
 
+fn write_capture(dir: &Path, data: &serde_json::Value) -> Result<()> {
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("training.json"))?;
+    let mut out = BufWriter::new(file);
+    serde_json::to_writer(&mut out, data)?;
+    out.flush()?;
+    out.get_ref().sync_all()?;
+    Ok(())
+}
+
 #[derive(Default)]
 struct Capture {
+    skip_winks: bool,
     grid: Vec<Vec<Frame>>,
     cues: Vec<Vec<Frame>>,
     window: Window,
@@ -109,7 +131,7 @@ impl Capture {
     fn target(&self) -> Option<Target> {
         if let Some([x, y]) = TRAIN.into_iter().chain(CHECK).nth(self.grid.len()) {
             Some((x as f32, y as f32, Cue::Normal))
-        } else if self.cues.len() < CUES {
+        } else if !self.skip_winks && self.cues.len() < CUES {
             Some((0., 0., CYCLE[self.cues.len() % CYCLE.len()]))
         } else {
             None
@@ -182,7 +204,8 @@ impl Capture {
             "discarded_sparse_intervals":self.discarded});
         if let Err(error) = session.and_then(|_| {
             ensure!(
-                self.grid.len() == GRID && self.cues.len() == CUES,
+                self.grid.len() == GRID
+                    && self.cues.len() == if self.skip_winks { 0 } else { CUES },
                 "incomplete training session"
             );
             Ok(())
@@ -199,22 +222,18 @@ impl Capture {
             .iter()
             .map(|block| block.iter().map(closure).collect())
             .collect();
-        report["lids"] = lids::learn(&grid, &cues);
+        report["lids"] = if self.skip_winks {
+            json!({"accepted":false, "skipped":true, "reason":"winks deferred to final pass"})
+        } else {
+            lids::learn(&grid, &cues)
+        };
 
         let targets: Vec<Point> = TRAIN.into_iter().chain(CHECK).collect();
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(dir.join("training.json"))?;
-        let mut out = BufWriter::new(file);
-        serde_json::to_writer(
-            &mut out,
+        write_capture(
+            dir,
             &json!({"targets_deg":targets,"training_targets":TRAIN.len(),
             "grid":self.grid,"cues":self.cues}),
         )?;
-        out.flush()?;
-        out.get_ref().sync_all()?;
         save(&dir.join("report.json"), &report)?;
         if report["lids"]["accepted"] == true {
             save(&dir.join("lid-candidate.json"), &report["lids"]["profile"])?;
@@ -233,9 +252,16 @@ pub fn run(dir: &Path) -> Result<()> {
     );
     let rx = UdpSocket::bind("127.0.0.1:19021")?;
     rx.set_nonblocking(true)?;
-    let mut capture = Capture::default();
+    if let Some(placement) = std::env::var_os("DCS_GAZE_RESEAT") {
+        return reseat::run(dir, &rx, &placement);
+    }
+    let mut capture = Capture {
+        skip_winks: std::env::var_os("DCS_GAZE_SKIP_WINKS").as_deref()
+            == Some(std::ffi::OsStr::new("1")),
+        ..Capture::default()
+    };
     let session = xr::run(|ready| {
-        let batch = receive(&rx)?;
+        let batch = receive(&rx, VALUES)?;
         capture.frame(Instant::now(), ready, batch)
     });
     capture.finish(dir, session)
@@ -262,8 +288,8 @@ mod tests {
     fn exact_packets_only_and_burst_duplicates_removed() {
         let s = sample(Cue::Normal);
         let mut packet: Vec<_> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
-        assert_eq!(decode(&packet).unwrap(), s);
-        assert!(decode(&packet[..24]).is_none());
+        assert_eq!(decode(&packet, VALUES).unwrap(), s);
+        assert!(decode(&packet[..24], VALUES).is_none());
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_nonblocking(true).unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -279,7 +305,7 @@ mod tests {
         tx.send(&packet).unwrap();
         packet[..4].copy_from_slice(&3f32.to_le_bytes());
         tx.send(&packet).unwrap();
-        let frames = receive(&rx).unwrap();
+        let frames = receive(&rx, VALUES).unwrap();
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0], s);
         assert_eq!(frames[1][6], 5.);
@@ -393,6 +419,15 @@ mod tests {
         assert_eq!(read("report.json")["lids"]["accepted"], false);
         assert!(!dir.join("lid-candidate.json").exists());
         fs::remove_file(dir.join("training.json")).unwrap();
+
+        // The first pass in a paired run must end on the final center.
+        capture.skip_winks = true;
+        capture.cues.clear();
+        assert!(capture.target().is_none());
+        capture.finish(&dir, Ok(())).unwrap();
+        assert_eq!(read("report.json")["lids"]["skipped"], true);
+        assert_eq!(read("training.json")["cues"], json!([]));
+        assert!(!dir.join("lid-candidate.json").exists());
 
         // An interrupted XR session writes only the failure report.
         assert!(capture

@@ -1,0 +1,375 @@
+//! Short measurements on separate headset placements. Only the last run
+//! asks for winks, so their aftereffects cannot contaminate the gaze grid.
+use super::{
+    receive, save, write_capture, Cue, Frame, Point, Target, Window, CUES, CYCLE, MAX_GAP, VALUES,
+};
+use crate::{fit, xr};
+use anyhow::{bail, ensure, Result};
+use serde_json::json;
+use std::{
+    ffi::OsStr,
+    hash::{BuildHasher, RandomState},
+    net::UdpSocket,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+// Append squint and widen, right then left, to each complete training frame.
+pub(super) const WIDTH: usize = VALUES + 4;
+const TRANSITION: Duration = Duration::from_millis(1500);
+const RECOVERY: Duration = Duration::from_secs(20);
+
+fn targets() -> Vec<Point> {
+    let mut locations = vec![
+        [16, 12],
+        [16, -17],
+        [-16, 12],
+        [-16, -17],
+        [0, -9],
+        [-8, 0],
+        [8, 0],
+    ];
+    // A fresh per-run key breaks the association between pitch and elapsed
+    // time. Save the actual order and reserve two centers for drift scoring.
+    let seed = RandomState::new();
+    locations.sort_by_key(|p| seed.hash_one(p));
+    locations.insert(0, [0, 0]);
+    locations.insert(5, [0, 0]);
+    locations.push([0, 0]);
+    locations.into_iter().map(|p| p.map(f64::from)).collect()
+}
+
+fn stable_center(frames: &[Frame]) -> bool {
+    let open: Vec<fit::Pair> = frames
+        .iter()
+        .filter(|f| f[2] <= 0.35 && f[5] <= 0.35)
+        .map(|f| [0, 3].map(|i| [f[i + 1], f[i]].map(|v| (v as f64 - 0.5) * 90.)))
+        .collect();
+    open.len() * 5 >= frames.len() * 3 && fit::fixation(&open).is_some()
+}
+
+#[derive(Default)]
+struct Check {
+    placement: u8,
+    targets: Vec<Point>,
+    grid: Vec<Window>,
+    cues: Vec<Window>,
+    transitions: Vec<Window>,
+    recovery: Window,
+    last: Option<Instant>,
+    window: Window,
+    transition: Window,
+    attempts: usize,
+    discarded: usize,
+}
+
+impl Check {
+    fn new(placement: u8) -> Self {
+        Self {
+            placement,
+            targets: targets(),
+            ..Self::default()
+        }
+    }
+
+    fn target(&self) -> Option<Target> {
+        if let Some(&[x, y]) = self.targets.get(self.grid.len()) {
+            Some((x as f32, y as f32, Cue::Normal))
+        } else if self.placement != 3 {
+            None
+        } else if self.cues.len() < CUES {
+            Some((0., 0., CYCLE[self.cues.len() % CYCLE.len()]))
+        } else if self.recovery.frames.is_empty() {
+            Some((0., 0., Cue::Normal))
+        } else {
+            None
+        }
+    }
+
+    fn frame(&mut self, now: Instant, ready: bool, batch: Vec<Frame>) -> Result<Option<Target>> {
+        let Some(target) = self.target() else {
+            return Ok(None);
+        };
+        let grid = self.grid.len() < self.targets.len();
+        let first = self.grid.is_empty();
+        let gap = self
+            .last
+            .replace(now)
+            .is_some_and(|t| now.duration_since(t) > MAX_GAP);
+        if !ready || gap {
+            // After a cue has been displayed there is no way to replay its
+            // onset or reconstruct the missing part of its recovery.
+            ensure!(grid, "lost tracking during wink or recovery");
+            self.window = Window::default();
+            if !ready {
+                return Ok(Some((0., 0., Cue::Normal)));
+            }
+        }
+
+        let start = *self.window.start.get_or_insert(now);
+        let age = now.duration_since(start);
+        let wink = target.2 != Cue::Normal;
+        let (settle, length) = if first {
+            (Duration::from_secs(2), Duration::from_secs(2))
+        } else if grid {
+            (Duration::from_millis(700), Duration::from_millis(900))
+        } else if wink {
+            (TRANSITION, TRANSITION)
+        } else {
+            (Duration::ZERO, RECOVERY)
+        };
+        let Some(elapsed) = age.checked_sub(settle) else {
+            if wink {
+                self.transition.collect(age, batch, false);
+            }
+            return Ok(Some(target));
+        };
+        if elapsed < length {
+            self.window.collect(elapsed, batch, false);
+            return Ok(Some(target));
+        }
+
+        let window = std::mem::take(&mut self.window);
+        if grid {
+            if window.covered(length) && (!first || stable_center(&window.frames)) {
+                self.grid.push(window);
+                self.attempts = 0;
+                eprintln!(
+                    "Measured target {} of {}",
+                    self.grid.len(),
+                    self.targets.len()
+                );
+            } else {
+                self.discarded += 1;
+                self.attempts += 1;
+                ensure!(
+                    self.attempts < 3,
+                    "target {} lacked continuous data or stable initial center after three attempts",
+                    self.grid.len() + 1
+                );
+                eprintln!("Repeating sparse target or unstable initial center");
+            }
+        } else if wink {
+            ensure!(
+                self.transition.covered(TRANSITION) && window.covered(length),
+                "sparse data during wink cue {}",
+                self.cues.len() + 1
+            );
+            self.transitions.push(std::mem::take(&mut self.transition));
+            self.cues.push(window);
+        } else {
+            ensure!(window.covered(length), "sparse data during wink recovery");
+            self.recovery = window;
+        }
+
+        // Drain the old sample before presenting the new cue. Each timestamp
+        // measures receipt at an XR frame, not camera exposure or display.
+        let next = self.target();
+        if let Some((_, _, cue)) = next {
+            self.window.start = Some(now);
+            if cue != Cue::Normal {
+                eprintln!("Wink cue: {cue:?}");
+            } else if self.cues.len() == CUES {
+                eprintln!("Keep looking at the center dot for 20 seconds");
+            }
+        }
+        Ok(next)
+    }
+
+    fn finish(&self, dir: &Path, session: Result<()>) -> Result<()> {
+        let mut report = json!({"placement":self.placement, "completed_targets":self.grid.len(),
+            "completed_cues":self.cues.len(), "discarded_intervals":self.discarded});
+        if let Err(error) = session.and_then(|_| {
+            ensure!(self.target().is_none(), "incomplete headset placement");
+            Ok(())
+        }) {
+            report["reason"] = json!(error.to_string());
+            save(&dir.join("report.json"), &report)?;
+            return Err(error);
+        }
+        fn frames(blocks: &[Window]) -> Vec<&Vec<Frame>> {
+            blocks.iter().map(|b| &b.frames).collect()
+        }
+        fn times(blocks: &[Window]) -> Vec<&Vec<u64>> {
+            blocks.iter().map(|b| &b.elapsed_ms).collect()
+        }
+        write_capture(
+            dir,
+            &json!({
+                "placement":self.placement, "targets_deg":self.targets,
+                "grid":frames(&self.grid), "grid_ms":times(&self.grid),
+                "cues":frames(&self.cues), "cues_ms":times(&self.cues),
+                "transitions":frames(&self.transitions), "transitions_ms":times(&self.transitions),
+                "recovery":self.recovery.frames, "recovery_ms":self.recovery.elapsed_ms,
+            }),
+        )?;
+        save(&dir.join("report.json"), &report)
+    }
+}
+
+pub(super) fn run(dir: &Path, rx: &UdpSocket, placement: &OsStr) -> Result<()> {
+    let placement = match placement.to_str() {
+        Some("1") => 1,
+        Some("2") => 2,
+        Some("3") => 3,
+        _ => bail!("DCS_GAZE_RESEAT must be 1, 2 or 3"),
+    };
+    let mut check = Check::new(placement);
+    let session = xr::run(|ready| {
+        let batch = receive(rx, WIDTH)?;
+        check.frame(Instant::now(), ready, batch)
+    });
+    check.finish(dir, session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::training::decode;
+    use serde_json::Value;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    fn sample(ms: u64) -> Frame {
+        let mut f = vec![0.; WIDTH];
+        f[..6].copy_from_slice(&[0.5, 0.6, 0.1, 0.6, 0.5, 0.1]);
+        f[6] = ms as f32;
+        f[VALUES..].copy_from_slice(&[0.1, 0.2, 0.3, 0.4]);
+        f
+    }
+
+    #[test]
+    fn requires_the_extended_stream_with_valid_expressions() {
+        let original = sample(0);
+        let mut bytes: Vec<_> = original.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(decode(&bytes, WIDTH).unwrap(), original);
+        assert!(decode(&bytes[..4 * VALUES], WIDTH).is_none());
+        assert!(decode(&bytes, VALUES).is_none());
+        bytes[4 * VALUES..4 * VALUES + 4].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(decode(&bytes, WIDTH).is_none());
+    }
+
+    #[test]
+    fn checks_only_the_initial_center_for_stability() {
+        let mut c = Check::new(1);
+        let t = Instant::now();
+        for ms in (0..=9600).step_by(20) {
+            let mut s = sample(ms);
+            if (4000..8000).contains(&ms) {
+                if ms == 7000 {
+                    s[2] = 0.9;
+                } // ordinary blink
+            } else if ms % 40 == 0 {
+                s[0] = 0.7;
+            }
+            c.frame(t + Duration::from_millis(ms), true, vec![s])
+                .unwrap();
+        }
+        assert_eq!(c.discarded, 1);
+        assert_eq!(c.grid.len(), 2);
+        assert_eq!(c.grid[0].frames[0][6], 6000.);
+    }
+
+    #[test]
+    fn interruptions_cannot_masquerade_as_wink_onset() {
+        let mut c = Check::new(3);
+        c.grid.resize_with(10, Window::default);
+        let t = Instant::now();
+        c.frame(t, true, vec![]).unwrap();
+        assert!(c
+            .frame(t + Duration::from_millis(20), false, vec![])
+            .is_err());
+        assert!(c.frame(t + Duration::from_secs(1), true, vec![]).is_err());
+    }
+
+    #[test]
+    fn records_three_placements_with_winks_only_after_all_grids() {
+        for placement in 1..=3 {
+            let mut c = Check::new(placement);
+            assert_eq!(c.targets.len(), 10);
+            for i in [0, 5, 9] {
+                assert_eq!(c.targets[i], fit::CENTER);
+            }
+            for p in [
+                [16., 12.],
+                [16., -17.],
+                [-16., 12.],
+                [-16., -17.],
+                [0., -9.],
+                [-8., 0.],
+                [8., 0.],
+            ] {
+                assert!(c.targets.contains(&p));
+            }
+            let t = Instant::now();
+            let mut finished = None;
+            for ms in (0..65000).step_by(20) {
+                let result = c
+                    .frame(t + Duration::from_millis(ms), true, vec![sample(ms)])
+                    .unwrap();
+                let Some((x, y, cue)) = result else {
+                    finished = Some(ms);
+                    break;
+                };
+                if ms < 18400 {
+                    assert_eq!(cue, Cue::Normal);
+                    assert_eq!([x as f64, y as f64], c.targets[c.grid.len()]);
+                } else {
+                    assert_eq!(placement, 3);
+                    assert_eq!((x, y), (0., 0.));
+                    let index = (ms - 18400) as usize / 3000;
+                    assert_eq!(
+                        cue,
+                        if index < CUES {
+                            CYCLE[index % 4]
+                        } else {
+                            Cue::Normal
+                        }
+                    );
+                }
+            }
+            assert_eq!(finished, Some(if placement == 3 { 62400 } else { 18400 }));
+            let dir = std::env::temp_dir()
+                .join(format!("gaze-placement-{}-{placement}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            c.finish(&dir, Ok(())).unwrap();
+            let file = dir.join("training.json");
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(data["placement"], placement);
+            assert_eq!(data["grid"][0].as_array().unwrap().len(), 100);
+            assert_eq!(data["grid"][0][0][6], 2000.);
+            assert_eq!(data["grid_ms"][0][0], 0);
+            assert_eq!(data["grid_ms"][1][44], 880);
+            let cues = if placement == 3 { 8 } else { 0 };
+            for (name, count) in [("grid", 10), ("cues", cues), ("transitions", cues)] {
+                let blocks = data[name].as_array().unwrap();
+                assert_eq!(blocks.len(), count);
+                for (i, block) in blocks.iter().enumerate() {
+                    let rows = block.as_array().unwrap();
+                    assert_eq!(
+                        rows.len(),
+                        data[format!("{name}_ms")][i].as_array().unwrap().len()
+                    );
+                    assert!(rows.iter().all(|f| f.as_array().unwrap().len() == WIDTH));
+                }
+            }
+            if placement == 3 {
+                assert_eq!(data["transitions"][0][0][6], 18420.);
+                assert_eq!(data["transitions_ms"][0][0], 20);
+                assert_eq!(data["cues"][0][0][6], 19900.);
+                assert_eq!(data["cues_ms"][0][0], 0);
+                assert_eq!(data["recovery"][0][6], 42420.);
+                assert_eq!(data["recovery_ms"][998], 19980);
+            } else {
+                assert_eq!(data["recovery"], json!([]));
+                assert_eq!(data["recovery_ms"], json!([]));
+            }
+            fs::remove_file(file).unwrap();
+            fs::remove_file(dir.join("report.json")).unwrap();
+            fs::remove_dir(dir).unwrap();
+        }
+    }
+}
